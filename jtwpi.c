@@ -100,7 +100,6 @@
 
 #define A_APP_BASE 1000
 #define A_APP_MAX  1300
-#define DEFAULT_APP_MAX 64
 #define APP_CHOICE_MAX (A_APP_MAX - A_APP_BASE)
 #define APP_CHOICE_ROWS 9
 #define NBUFS         2
@@ -188,11 +187,6 @@ typedef struct {
     char id[160];
     char mime[2048];
 } AppEnt;
-
-typedef struct {
-    char mime[128];
-    char id[160];
-} DefaultApp;
 
 typedef enum { MI_ACTION, MI_SEP, MI_SUB, MI_CHECK } MenuKind;
 
@@ -427,11 +421,9 @@ struct App {
     char clip[64][PATH_MAX];
     int n_clip, clip_cut;
 
-    /* Installed applications and remembered default-app choices. */
+    /* Installed applications; defaults come from the shared XDG store. */
     AppEnt apps[APP_CHOICE_MAX];
     int n_apps;
-    DefaultApp defaults[DEFAULT_APP_MAX];
-    int n_defaults;
 
     /* Basenames created by the last paste/drop.  Re-applied after every icon
      * rescan until the user selects something, so background refreshes cannot
@@ -523,7 +515,6 @@ static void dialog_open(Out *o, DialogKind kind, const char *title,
                         const char *prompt, const char *initial,
                         const char *info, int ok_id,
                         void (*on_ok)(Out *, const char *, int));
-static void default_app_put(App *a, const char *mime, const char *id);
 static void xfer_poll(App *a);
 static void xfer_finish(App *a, int code);
 static void fs_op_start(App *a, int op, char (*paths)[PATH_MAX], int n);
@@ -1442,14 +1433,8 @@ static void state_load(App *a)
         char *k = line, *v = eq + 1;
         trim(k); trim(v);
         if (!sec[0] && !strcmp(k, "default")) {
-            /* default=<mime>=<desktop-id>, same format jtfiles uses. */
-            char pair[384];
-            snprintf(pair, sizeof pair, "%s", v);
-            char *mid = strchr(pair, '=');
-            if (mid) {
-                *mid = 0;
-                default_app_put(a, pair, mid + 1);
-            }
+            /* Kept for compatibility only. Defaults now come from XDG. */
+            continue;
         }
         state_set(sec, k, v);
     }
@@ -1465,6 +1450,23 @@ static void state_save(App *a)
         if (a->outs[i].dragging) return;
     char path[PATH_MAX];
     path_join(path, sizeof path, a->state_path, "state.ini");
+
+    /* Preserve old default= lines verbatim so no data is destroyed when we
+     * rewrite the state file for unrelated settings.  They are no longer
+     * read: XDG mimeapps.list is now the only default-app source. */
+    char old_defaults[64][512];
+    int n_old_defaults = 0;
+    FILE *old = fopen(path, "r");
+    if (old) {
+        char line[512];
+        while (fgets(line, sizeof line, old) &&
+               n_old_defaults < (int)(sizeof old_defaults / sizeof old_defaults[0]))
+            if (!strncmp(line, "default=", 8))
+                snprintf(old_defaults[n_old_defaults++], sizeof old_defaults[0],
+                         "%s", line);
+        fclose(old);
+    }
+
     char tmp[PATH_MAX];
     snprintf(tmp, sizeof tmp, "%s.tmp", path);
     FILE *f = fopen(tmp, "w");
@@ -1473,8 +1475,8 @@ static void state_save(App *a)
     char v[64], sec[200];
     const char *show = a->show_icons ? "true" : "false";
     const char *snap = a->snap ? "true" : "false";
-    for (int i = 0; i < a->n_defaults; i++)
-        fprintf(f, "default=%s=%s\n", a->defaults[i].mime, a->defaults[i].id);
+    for (int i = 0; i < n_old_defaults; i++)
+        fputs(old_defaults[i], f);
     fprintf(f, "\n[general]\n");
     fprintf(f, "show_icons=%s\n", show);
     fprintf(f, "snap=%s\n", snap);
@@ -1642,23 +1644,6 @@ static void launch_app(App *a, int index, const char *path)
     status_set(a, "Opening with %s", ap->name);
 }
 
-static void default_app_put(App *a, const char *mime, const char *id)
-{
-    if (!mime || !mime[0] || !id || !id[0]) return;
-    for (int i = 0; i < a->n_defaults; i++) {
-        if (!strcmp(a->defaults[i].mime, mime)) {
-            snprintf(a->defaults[i].id, sizeof a->defaults[i].id, "%s", id);
-            return;
-        }
-    }
-    if (a->n_defaults >= DEFAULT_APP_MAX) return;
-    snprintf(a->defaults[a->n_defaults].mime,
-             sizeof a->defaults[a->n_defaults].mime, "%s", mime);
-    snprintf(a->defaults[a->n_defaults].id,
-             sizeof a->defaults[a->n_defaults].id, "%s", id);
-    a->n_defaults++;
-}
-
 static int find_app_by_id(App *a, const char *id)
 {
     if (!id || !id[0]) return -1;
@@ -1667,37 +1652,29 @@ static int find_app_by_id(App *a, const char *id)
     return -1;
 }
 
-static void default_app_set(App *a, const char *mime, const char *id)
+/* Defaults live only in the user's XDG mimeapps.list, which is the same
+ * store Nemo and every other GIO/GTK app use.  No private per-app list is
+ * consulted, so jtwpi and jtfiles can never disagree about a default. */
+static int default_app_set(App *a, const char *mime, const char *id)
 {
-    default_app_put(a, mime, id);
-    /* Write the desktop-wide association too, so Nemo/GIO see the same
-     * default.  Our own state stays as a fallback if GIO is unavailable. */
+    (void)a;
+    if (!mime || !*mime || !id || !*id) return 0;
     GDesktopAppInfo *info = g_desktop_app_info_new(id);
-    if (info) {
-        GError *err = NULL;
-        g_app_info_set_as_default_for_type(G_APP_INFO(info), mime, &err);
-        if (err) g_clear_error(&err);
-        g_object_unref(info);
-    }
-    state_save(a);
+    if (!info) return 0;
+    GError *err = NULL;
+    gboolean ok = g_app_info_set_as_default_for_type(G_APP_INFO(info), mime,
+                                                     &err);
+    if (err) g_clear_error(&err);
+    g_object_unref(info);
+    return ok ? 1 : 0;
 }
 
 static const char *default_app_id(App *a, const char *mime)
 {
+    (void)a;
     static char system[160];
     system[0] = '\0';
     if (!mime || !mime[0]) return "";
-    for (int i = 0; i < a->n_defaults; i++) {
-        if (strcmp(a->defaults[i].mime, mime)) continue;
-        const char *id = a->defaults[i].id;
-        /* Forget stale remembered defaults instead of failing to open. */
-        GDesktopAppInfo *info = g_desktop_app_info_new(id);
-        if (info) {
-            g_object_unref(info);
-            return id;
-        }
-        break;
-    }
     GAppInfo *info = g_app_info_get_default_for_type(mime, FALSE);
     if (info) {
         const char *id = g_app_info_get_id(info);
@@ -3720,9 +3697,12 @@ static void dialog_commit(void)
         if (d->selected >= 0 && d->selected < d->nchoices) {
             int index = d->choices[d->selected];
             if (index >= 0 && index < a->n_apps) {
-                default_app_set(a, d->text, a->apps[index].id);
-                status_set(a, "Default app for %s: %s", d->text,
-                           a->apps[index].name);
+                if (default_app_set(a, d->text, a->apps[index].id))
+                    status_set(a, "Default app for %s: %s", d->text,
+                               a->apps[index].name);
+                else
+                    status_set(a, "Could not save default app for %s",
+                               d->text);
                 if (d->launch_after && d->path[0])
                     launch_app(a, index, d->path);
             }

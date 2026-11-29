@@ -3007,7 +3007,10 @@ static void draw_icon(App *a, cairo_t *cr, Out *o, DIcon *ic,
             cairo_stroke(cr);
         }
     } else if (ic->hover) {
-        cairo_set_source_rgba(cr, 1, 1, 1, 0.11);
+        /* Same accent tint as jtfiles hover, just strong enough to read
+         * against the desktop wallpaper. */
+        cairo_set_source_rgba(cr, JTI_R(a->pal.accent), JTI_G(a->pal.accent),
+                              JTI_B(a->pal.accent), 0.18);
         jti_rounded_rect(cr, x + 2, y + 2, cw - 4, ch - 4, 7);
         cairo_fill(cr);
     }

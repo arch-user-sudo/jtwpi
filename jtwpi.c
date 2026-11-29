@@ -186,9 +186,6 @@ typedef struct {
     cairo_surface_t *sf;
     int sf_px;
     unsigned sf_accent;
-    cairo_surface_t *label_sf;      /* cached rendered label */
-    int label_px;                   /* icon size the label was rendered for */
-    char label_name[256];           /* name the label was rendered for */
 } DIcon;
 
 /* Shared thumbnail cache entry.  jtwpi has one set for every output because
@@ -2005,7 +2002,6 @@ static void icon_free(DIcon *ic)
     free(ic->path); free(ic->key); free(ic->name);
     free(ic->icon); free(ic->exec);
     if (ic->sf) cairo_surface_destroy(ic->sf);
-    if (ic->label_sf) cairo_surface_destroy(ic->label_sf);
     memset(ic, 0, sizeof *ic);
 }
 
@@ -2127,6 +2123,18 @@ static int cell_h(void)
 {
     return CELL_PAD_TOP + g_app->icon_size + CELL_LABEL_GAP +
            LABEL_HEIGHT + CELL_PAD_BOTTOM;
+}
+
+/* Rasterize cached art at device resolution, like jtfiles.  The cairo context
+ * is already scaled by the output scale, so a surface of this many pixels
+ * maps one source pixel to one device pixel. */
+static int icon_device_px(const App *a, const Out *o)
+{
+    int scale = o && o->scale > 0 ? o->scale : 1;
+    int px = (int)ceil((double)a->icon_size * (double)scale);
+    if (px < 8) px = 8;
+    if (px > 512) px = 512;
+    return px;
 }
 
 /* Round a pixel position to the nearest grid point, but only when snap is on. */
@@ -2351,9 +2359,9 @@ static void select_in_rect(Out *o, double x0, double y0, double x1, double y1,
 
 /* ---- icon rendering ------------------------------------------------------ */
 
-static void icon_surface_for(App *a, DIcon *ic)
+static void icon_surface_for(App *a, Out *o, DIcon *ic)
 {
-    int px = a->icon_size;
+    int px = icon_device_px(a, o);
     if (ic->sf && ic->sf_px == px && ic->sf_accent == a->accent) return;
     if (ic->sf) cairo_surface_destroy(ic->sf);
     ic->sf = jti_icon_surface(ic->icon, px, &a->pal, 1, ic->name);
@@ -2819,7 +2827,7 @@ static int thumb_collect(App *a)
     return applied;
 }
 
-static cairo_surface_t *thumbnail_get(App *a, const DIcon *ic)
+static cairo_surface_t *thumbnail_get(App *a, const Out *o, const DIcon *ic)
 {
     if (!a || !ic || !ic->path || !thumb_started) return NULL;
     if (ic->is_dir || ic->is_desktop) return NULL;
@@ -2832,7 +2840,7 @@ static cairo_surface_t *thumbnail_get(App *a, const DIcon *ic)
           strstr(icon, "pdf")))
         return NULL;
 
-    int px = a->icon_size;
+    int px = icon_device_px(a, o);
     if (px < 16) px = 16;
     if (px > 256) px = 256;
     unsigned gen = atomic_load_explicit(&g_thumb_gen, memory_order_relaxed);
@@ -2943,46 +2951,55 @@ static void thumbnail_draw(cairo_t *cr, cairo_surface_t *sf,
     cairo_restore(cr);
 }
 
-/* Render the icon label once into a cached surface.  Rebuilding a
- * PangoLayout for every icon on every pointer-motion frame was the main
- * source of drag lag; a cached surface makes drawing just a composite. */
-static void label_surface_for(App *a, DIcon *ic)
+/* Blit a cached surface that was rasterized at device resolution back into
+ * an already-scaled context.  The pattern matrix maps the logical icon
+ * rectangle onto the cached pixels, and NEAREST keeps one source pixel on one
+ * device pixel instead of resampling it a second time. */
+static void draw_cached_icon(cairo_t *cr, cairo_surface_t *sf, int px,
+                             double size, double x, double y)
 {
-    int cw = cell_w();
-    int lw = cw - 10, lh = LABEL_HEIGHT;
-    const char *name = ic->name ? ic->name : "";
-    if (ic->label_sf && ic->label_px == a->icon_size &&
-        !strncmp(ic->label_name, name, sizeof ic->label_name))
-        return;
-    if (ic->label_sf) { cairo_surface_destroy(ic->label_sf); ic->label_sf = NULL; }
-    if (lw <= 0 || lh <= 0) return;
+    if (!sf || px <= 0 || size <= 0.0) return;
+    cairo_save(cr);
+    cairo_pattern_t *pat = cairo_pattern_create_for_surface(sf);
+    cairo_matrix_t m;
+    double sc = (double)px / size;
+    cairo_matrix_init_scale(&m, sc, sc);
+    cairo_matrix_translate(&m, -x, -y);
+    cairo_pattern_set_matrix(pat, &m);
+    cairo_pattern_set_filter(pat, CAIRO_FILTER_NEAREST);
+    cairo_set_source(cr, pat);
+    cairo_rectangle(cr, x, y, size, size);
+    cairo_fill(cr);
+    cairo_pattern_destroy(pat);
+    cairo_restore(cr);
+}
 
-    cairo_surface_t *sf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, lw, lh);
-    if (cairo_surface_status(sf) != CAIRO_STATUS_SUCCESS) {
-        cairo_surface_destroy(sf); return;
-    }
-    cairo_t *lcr = cairo_create(sf);
-    PangoLayout *l = pango_cairo_create_layout(lcr);
-    PangoFontDescription *fd = pango_font_description_new();
-    pango_font_description_set_family(fd, "Sans");
-    pango_font_description_set_absolute_size(fd, 11 * PANGO_SCALE);
-    pango_layout_set_font_description(l, fd);
-    pango_font_description_free(fd);
-    pango_layout_set_width(l, lw * PANGO_SCALE);
+/* Labels are drawn live with Pango on the scaled output context, like
+ * jtfiles.  A label surface cached at logical size was the source of the
+ * blocky text at scale > 1. */
+static void draw_icon_label(App *a, cairo_t *cr, const DIcon *ic,
+                            double x, double y, int cw)
+{
+    const char *name = ic->name ? ic->name : "";
+    double lw = (double)cw - 10.0;
+    if (!*name || lw <= 0.0) return;
+
+    double ly = y + CELL_PAD_TOP + a->icon_size + CELL_LABEL_GAP;
+    PangoLayout *l = jti_layout(cr, name, 11, 700, 0.0);
+    pango_layout_set_width(l, (int)lround(lw * PANGO_SCALE));
     pango_layout_set_alignment(l, PANGO_ALIGN_CENTER);
     pango_layout_set_wrap(l, PANGO_WRAP_WORD_CHAR);
     pango_layout_set_ellipsize(l, PANGO_ELLIPSIZE_END);
     pango_layout_set_height(l, -2);
-    pango_layout_set_text(l, name, -1);
-    cairo_set_source_rgba(lcr, 1, 1, 1, 1);
-    cairo_move_to(lcr, 0, 0);
-    pango_cairo_show_layout(lcr, l);
-    g_object_unref(l);
-    cairo_destroy(lcr);
 
-    ic->label_sf = sf;
-    ic->label_px = a->icon_size;
-    snprintf(ic->label_name, sizeof ic->label_name, "%s", name);
+    cairo_save(cr);
+    cairo_rectangle(cr, x + 5.0, ly, lw, LABEL_HEIGHT);
+    cairo_clip(cr);
+    cairo_move_to(cr, x + 5.0, ly);
+    jti_rgba(cr, a->pal.fg, 1.0);
+    pango_cairo_show_layout(cr, l);
+    cairo_restore(cr);
+    g_object_unref(l);
 }
 
 static void draw_icon(App *a, cairo_t *cr, Out *o, DIcon *ic,
@@ -3030,47 +3047,26 @@ static void draw_icon(App *a, cairo_t *cr, Out *o, DIcon *ic,
     double ix = x + (cw - a->icon_size) / 2.0;  /* center icon in the cell */
     double iy = y + CELL_PAD_TOP;               /* same top as the old GTK version */
     if (open > 0.0) {
-        cairo_surface_t *sf = jti_icon_surface_open(ic->icon, a->icon_size,
-                                                   &a->pal, 1, ic->name, open);
+        int px = icon_device_px(a, o);
+        cairo_surface_t *sf = jti_icon_surface_open(ic->icon, px, &a->pal,
+                                                    1, ic->name, open);
         if (sf) {
-            cairo_save(cr);
-            cairo_set_source_surface(cr, sf, ix, iy);
-            cairo_rectangle(cr, ix, iy, a->icon_size, a->icon_size);
-            cairo_fill(cr);
-            cairo_restore(cr);
+            draw_cached_icon(cr, sf, px, a->icon_size, ix, iy);
             cairo_surface_destroy(sf);
         }
     } else {
-        cairo_surface_t *thumb = thumbnail_get(a, ic);
+        cairo_surface_t *thumb = thumbnail_get(a, o, ic);
         if (thumb) {
             thumbnail_draw(cr, thumb, a->icon_size, ix, iy);
         } else {
-            icon_surface_for(a, ic);
-            if (ic->sf) {
-                cairo_save(cr);
-                cairo_pattern_t *pat = cairo_pattern_create_for_surface(ic->sf);
-                cairo_matrix_t m;
-                double sc = (double)ic->sf_px / (double)a->icon_size;
-                cairo_matrix_init_scale(&m, sc, sc);
-                cairo_matrix_translate(&m, -ix, -iy);
-                cairo_pattern_set_matrix(pat, &m);
-                cairo_set_source(cr, pat);
-                cairo_rectangle(cr, ix, iy, a->icon_size, a->icon_size);
-                cairo_fill(cr);
-                cairo_pattern_destroy(pat);
-                cairo_restore(cr);
-            }
+            icon_surface_for(a, o, ic);
+            draw_cached_icon(cr, ic->sf, ic->sf_px,
+                             a->icon_size, ix, iy);
         }
     }
 
-    /* cached label, horizontally centered to match the icon */
-    label_surface_for(a, ic);
-    if (ic->label_sf) {
-        double ly = y + CELL_PAD_TOP + a->icon_size + CELL_LABEL_GAP;
-        cairo_set_source_surface(cr, ic->label_sf, x + 5, ly);
-        cairo_rectangle(cr, x + 5, ly, cw - 10, LABEL_HEIGHT);
-        cairo_fill(cr);
-    }
+    /* live Pango text, horizontally centered to match the icon */
+    draw_icon_label(a, cr, ic, x, y, cw);
 }
 
 /* Darken the wallpaper toward the edges of each output.  The sprite is a
@@ -5270,6 +5266,7 @@ static void output_scale(void *data, struct wl_output *o, int32_t f)
     for (int i = 0; i < out->n; i++) {
         if (out->icons[i].sf) cairo_surface_destroy(out->icons[i].sf);
         out->icons[i].sf = NULL;
+        out->icons[i].sf_px = 0;
     }
     out_mark(out);
     if (out->menu) {

@@ -4,7 +4,8 @@
  * Raw Wayland (zwlr_layer_shell_v1) + Cairo + Pango + xkbcommon.  No GTK,
  * no gtk-layer-shell, no icon themes: icons are drawn with the same
  * built-in Cairo set as jtfiles (see jticons.h) and follow the shared accent.
- * GIO is used only for MIME detection and default-application handling.
+ * GIO is used for MIME detection/default apps; image, video and PDF previews
+ * use the same ffmpeg/poppler thumbnail pipeline as jtfiles.
  *
  * Build: make
  * Run:   ./jtwpi                       desktop layer
@@ -31,6 +32,7 @@
 #include <pango/pangocairo.h>
 #include <gio/gio.h>
 #include <gio/gdesktopappinfo.h>
+#include <poppler/glib/poppler.h>
 #include <xkbcommon/xkbcommon.h>
 
 #include <ctype.h>
@@ -44,6 +46,7 @@
 #include <pwd.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -53,6 +56,7 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <pthread.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -97,6 +101,13 @@
 #define MAX_ICONS     1024
 #define MAX_MENU_ITEMS 320
 #define MENU_INSET    5
+
+#define THUMB_CACHE_MAX 256
+#define THUMB_QUEUE_MAX 128
+/* When more previews are on screen than fit in the cache, turn over only a
+ * few per paint so the desktop never flips wholesale between thumbnails and
+ * fallback icons on every frame. */
+#define THUMB_NEW_PER_FRAME 4
 
 #define A_APP_BASE 1000
 #define A_APP_MAX  1300
@@ -179,6 +190,23 @@ typedef struct {
     int label_px;                   /* icon size the label was rendered for */
     char label_name[256];           /* name the label was rendered for */
 } DIcon;
+
+/* Shared thumbnail cache entry.  jtwpi has one set for every output because
+ * the same desktop path can be drawn on several monitors. */
+typedef struct {
+    char path[PATH_MAX];
+    time_t mtime;
+    off_t size;
+    int px;
+    int state;                      /* 0 empty, 1 queued/running, 2 ready */
+    int failed;
+    unsigned gen;
+    cairo_surface_t *sf;
+    unsigned long long used;
+    unsigned long long seen;        /* paint that last asked for this thumb */
+    unsigned retries;               /* consecutive render failures */
+    unsigned long long retry_frame; /* earliest paint allowed to retry */
+} ThumbEnt;
 
 typedef struct {
     char name[128];
@@ -450,11 +478,20 @@ struct App {
     int ctl_fd, ctl_created;
     char ctl_path[256];
 
+    ThumbEnt thumbs[THUMB_CACHE_MAX];
+    unsigned long long thumb_clock;
+    unsigned long long thumb_frame;
+    int thumb_queued_this_frame;
+
     time_t dir_mtime;
     int quit;
 };
 
 static App *g_app;
+
+/* Bumped whenever the desktop icon set is reloaded so in-flight previews from
+ * the old set are discarded instead of being painted onto new icons. */
+static atomic_uint g_thumb_gen;
 
 /* ---- forward declarations ----------------------------------------------- */
 static void out_mark(Out *o);
@@ -1938,7 +1975,7 @@ static const char *icon_for_path(const DIcon *ic)
         if (!strcasecmp(e, "png") || !strcasecmp(e, "jpg") ||
             !strcasecmp(e, "jpeg") || !strcasecmp(e, "gif") ||
             !strcasecmp(e, "webp") || !strcasecmp(e, "svg") ||
-            !strcasecmp(e, "bmp")) return "image-x-generic";
+            !strcasecmp(e, "bmp") || !strcasecmp(e, "ico")) return "image-x-generic";
         if (!strcasecmp(e, "mp4") || !strcasecmp(e, "mkv") ||
             !strcasecmp(e, "webm") || !strcasecmp(e, "avi") ||
             !strcasecmp(e, "mov")) return "video-x-generic";
@@ -2002,6 +2039,13 @@ static void state_get_position(Out *o, DIcon *ic, int *x, int *y, int *aut)
  * for Arrange.  New files still get the first free cell. */
 static void out_load_icons(Out *o, int preserve)
 {
+    /* Any preview still rendering belongs to the old icon set. */
+    atomic_fetch_add_explicit(&g_thumb_gen, 1, memory_order_relaxed);
+    App *a = o->app;
+    if (a)
+        for (int i = 0; i < THUMB_CACHE_MAX; i++)
+            if (a->thumbs[i].state == 1) a->thumbs[i].state = 0;
+
     for (int i = 0; i < o->n; i++) icon_free(&o->icons[i]);
     o->n = 0;
     o->hover = o->press = -1;
@@ -2317,6 +2361,588 @@ static void icon_surface_for(App *a, DIcon *ic)
     ic->sf_accent = a->accent;
 }
 
+/* ---- thumbnail pipeline (same design as jtfiles) ------------------------ */
+
+struct png_mem {
+    const unsigned char *data;
+    size_t len;
+    size_t pos;
+};
+
+static cairo_status_t png_mem_read(void *closure, unsigned char *data,
+                                   unsigned int length)
+{
+    struct png_mem *m = closure;
+    if (m->pos + length > m->len) return CAIRO_STATUS_READ_ERROR;
+    memcpy(data, m->data + m->pos, length);
+    m->pos += length;
+    return CAIRO_STATUS_SUCCESS;
+}
+
+static cairo_surface_t *png_surface_from_mem(const unsigned char *buf,
+                                             size_t len)
+{
+    static const unsigned char sig[8] = { 0x89, 'P', 'N', 'G', '\r', '\n',
+                                          0x1a, '\n' };
+    if (len < sizeof sig || memcmp(buf, sig, sizeof sig)) return NULL;
+    struct png_mem m = { buf, len, 0 };
+    cairo_surface_t *sf = cairo_image_surface_create_from_png_stream(
+        png_mem_read, &m);
+    if (sf && cairo_surface_status(sf) != CAIRO_STATUS_SUCCESS) {
+        cairo_surface_destroy(sf);
+        return NULL;
+    }
+    return sf;
+}
+
+/* First page of a PDF, on white, with the same output contract as ffmpeg:
+ * an ARGB32 Cairo surface that can go straight into the PNG cache. */
+/* Serialize poppler: concurrent page renders can leave half-drawn surfaces,
+ * which show up as PDF previews that silently fail to appear. */
+static pthread_mutex_t pdf_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static cairo_surface_t *thumb_render_pdf_locked(const char *path, int px)
+{
+    GError *err = NULL;
+    char *uri = g_filename_to_uri(path, NULL, &err);
+    if (!uri) {
+        if (err) g_clear_error(&err);
+        return NULL;
+    }
+    PopplerDocument *doc = poppler_document_new_from_file(uri, NULL, &err);
+    g_free(uri);
+    if (!doc) {
+        if (err) g_clear_error(&err);
+        return NULL;
+    }
+    PopplerPage *page = poppler_document_get_page(doc, 0);
+    if (!page) {
+        g_object_unref(doc);
+        return NULL;
+    }
+
+    double pw = 1.0, ph = 1.0;
+    poppler_page_get_size(page, &pw, &ph);
+    int dim = px & ~1;
+    if (dim < 16) dim = 16;
+    if (dim > 256) dim = 256;
+    double side = pw > ph ? pw : ph;
+    double scale = dim / side;
+    int iw = (int)lround(pw * scale);
+    int ih = (int)lround(ph * scale);
+    if (iw < 1) iw = 1;
+    if (ih < 1) ih = 1;
+
+    cairo_surface_t *sf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32,
+                                                     iw, ih);
+    if (sf && cairo_surface_status(sf) == CAIRO_STATUS_SUCCESS) {
+        cairo_t *cr = cairo_create(sf);
+        cairo_set_source_rgb(cr, 1.0, 1.0, 1.0);
+        cairo_paint(cr);
+        cairo_scale(cr, scale, scale);
+        poppler_page_render(page, cr);
+        cairo_show_page(cr);
+        cairo_destroy(cr);
+        if (cairo_surface_status(sf) != CAIRO_STATUS_SUCCESS) {
+            cairo_surface_destroy(sf);
+            sf = NULL;
+        }
+    } else if (sf) {
+        cairo_surface_destroy(sf);
+        sf = NULL;
+    }
+    g_object_unref(page);
+    g_object_unref(doc);
+    return sf;
+}
+
+static cairo_surface_t *thumb_render_pdf(const char *path, int px)
+{
+    pthread_mutex_lock(&pdf_mu);
+    cairo_surface_t *sf = thumb_render_pdf_locked(path, px);
+    pthread_mutex_unlock(&pdf_mu);
+    return sf;
+}
+
+/* Render a still frame of an image or video with ffmpeg, straight into Cairo.
+ * No GStreamer, no GTK, no temporary thumbnail files. */
+static cairo_surface_t *thumb_render(const char *path, int px)
+{
+    const char *dot = strrchr(path, '.');
+    if (dot && !strcasecmp(dot, ".pdf"))
+        return thumb_render_pdf(path, px);
+
+    int dim = px & ~1;
+    if (dim < 16) dim = 16;
+    if (dim > 256) dim = 256;
+    char filter[96];
+    snprintf(filter, sizeof filter,
+             "scale=%d:%d:force_original_aspect_ratio=decrease", dim, dim);
+
+    /* Do not put "-ss 0" before -i: with image2 ffmpeg can consume the only
+     * frame of a JPEG.  The first frame is already the default start. */
+    char *av[] = {
+        (char *)"ffmpeg", (char *)"-v", (char *)"error",
+        (char *)"-i", (char *)path,
+        (char *)"-an", (char *)"-frames:v", (char *)"1",
+        (char *)"-vf", filter, (char *)"-f", (char *)"image2pipe",
+        (char *)"-vcodec", (char *)"png", (char *)"-", NULL
+    };
+
+    int p[2];
+    if (pipe2(p, O_CLOEXEC) < 0) return NULL;
+    pid_t pid = fork();
+    if (pid < 0) { close(p[0]); close(p[1]); return NULL; }
+    if (pid == 0) {
+        dup2(p[1], STDOUT_FILENO);
+        close(p[0]);
+        close(p[1]);
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            dup2(devnull, STDERR_FILENO);
+            if (devnull != STDERR_FILENO) close(devnull);
+        }
+        execvp("ffmpeg", av);
+        _exit(127);
+    }
+    close(p[1]);
+
+    size_t cap = 8192, len = 0;
+    unsigned char *buf = malloc(cap);
+    if (!buf) { close(p[0]); waitpid(pid, NULL, 0); return NULL; }
+    for (;;) {
+        if (len == cap) {
+            if (cap >= 12u * 1024u * 1024u) break;
+            size_t ncap = cap * 2;
+            unsigned char *nb = realloc(buf, ncap);
+            if (!nb) break;
+            buf = nb;
+            cap = ncap;
+        }
+        ssize_t n = read(p[0], buf + len, cap - len);
+        if (n > 0) { len += (size_t)n; continue; }
+        if (n < 0 && errno == EINTR) continue;
+        break;
+    }
+    close(p[0]);
+    int status = 0;
+    waitpid(pid, &status, 0);
+
+    cairo_surface_t *sf = NULL;
+    if (!WIFEXITED(status) || WEXITSTATUS(status) == 0)
+        sf = png_surface_from_mem(buf, len);
+    free(buf);
+    return sf;
+}
+
+typedef struct ThumbReq {
+    struct ThumbReq *next;
+    char path[PATH_MAX];
+    time_t mtime;
+    off_t size;
+    int px;
+    unsigned gen;
+} ThumbReq;
+
+typedef struct ThumbRes {
+    struct ThumbRes *next;
+    char path[PATH_MAX];
+    time_t mtime;
+    off_t size;
+    int px;
+    unsigned gen;
+    cairo_surface_t *sf;
+} ThumbRes;
+
+static pthread_mutex_t thumb_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t thumb_cv = PTHREAD_COND_INITIALIZER;
+static ThumbReq *thumb_q_head, *thumb_q_tail;
+static ThumbRes *thumb_res_head, *thumb_res_tail;
+static int thumb_q_len, thumb_stop, thumb_started;
+static pthread_t thumb_tid[2];
+static int thumb_wake[2] = { -1, -1 };
+static char thumb_dir[PATH_MAX];
+
+static uint64_t thumb_hash(const char *path, time_t mtime, off_t size, int px)
+{
+    uint64_t h = 1469598103934665603ULL;
+    for (const unsigned char *p = (const unsigned char *)path; *p; p++) {
+        h ^= *p;
+        h *= 1099511628211ULL;
+    }
+    h ^= (uint64_t)(unsigned long long)mtime; h *= 1099511628211ULL;
+    h ^= (uint64_t)(unsigned long long)size;  h *= 1099511628211ULL;
+    h ^= (uint64_t)px;                        h *= 1099511628211ULL;
+    return h;
+}
+
+static void thumb_cache_file(char *out, size_t n, const char *path,
+                             time_t mtime, off_t size, int px)
+{
+    snprintf(out, n, "%s/%016llx.png", thumb_dir,
+             (unsigned long long)thumb_hash(path, mtime, size, px));
+}
+
+static void thumb_cache_init(void)
+{
+    const char *base = getenv("XDG_CACHE_HOME");
+    char parent[PATH_MAX];
+    if (base && *base)
+        snprintf(parent, sizeof parent, "%s", base);
+    else {
+        const char *home = getenv("HOME");
+        snprintf(parent, sizeof parent, "%s/.cache",
+                 home && *home ? home : "/tmp");
+    }
+    snprintf(thumb_dir, sizeof thumb_dir, "%s/jtwpi/thumbnails", parent);
+    if (mkdir(parent, 0700) != 0 && errno != EEXIST) return;
+    char sub[PATH_MAX];
+    snprintf(sub, sizeof sub, "%s/jtwpi", parent);
+    if (mkdir(sub, 0700) != 0 && errno != EEXIST) return;
+    if (mkdir(thumb_dir, 0700) != 0 && errno != EEXIST) thumb_dir[0] = '\0';
+}
+
+static cairo_surface_t *thumb_cache_load(const char *path, time_t mtime,
+                                         off_t size, int px)
+{
+    if (!thumb_dir[0]) return NULL;
+    char file[PATH_MAX];
+    thumb_cache_file(file, sizeof file, path, mtime, size, px);
+    FILE *f = fopen(file, "rb");
+    if (!f) return NULL;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
+    long sz = ftell(f);
+    if (sz <= 8 || sz > 12 * 1024 * 1024) { fclose(f); return NULL; }
+    rewind(f);
+    unsigned char *buf = malloc((size_t)sz);
+    if (!buf) { fclose(f); return NULL; }
+    size_t got = fread(buf, 1, (size_t)sz, f);
+    fclose(f);
+    cairo_surface_t *sf = got == (size_t)sz ? png_surface_from_mem(buf, got) : NULL;
+    free(buf);
+    return sf;
+}
+
+static void thumb_cache_save(const char *path, time_t mtime, off_t size, int px,
+                             cairo_surface_t *sf)
+{
+    if (!thumb_dir[0] || !sf) return;
+    char file[PATH_MAX], tmp[PATH_MAX];
+    thumb_cache_file(file, sizeof file, path, mtime, size, px);
+    snprintf(tmp, sizeof tmp, "%s.tmp.%d", file, (int)getpid());
+    if (cairo_surface_write_to_png(sf, tmp) == CAIRO_STATUS_SUCCESS)
+        (void)!rename(tmp, file);
+    else
+        (void)!unlink(tmp);
+}
+
+static int thumb_submit(const char *path, time_t mtime, off_t size,
+                        int px, unsigned gen)
+{
+    if (!thumb_started) return 0;
+    ThumbReq *r = calloc(1, sizeof *r);
+    if (!r) return 0;
+    snprintf(r->path, sizeof r->path, "%s", path);
+    r->mtime = mtime;
+    r->size = size;
+    r->px = px;
+    r->gen = gen;
+    pthread_mutex_lock(&thumb_mu);
+    if (thumb_stop || thumb_q_len >= THUMB_QUEUE_MAX || thumb_wake[1] < 0) {
+        pthread_mutex_unlock(&thumb_mu);
+        free(r);
+        return 0;
+    }
+    /* Newest first: icons just scrolled or resized get rendered first. */
+    r->next = thumb_q_head;
+    thumb_q_head = r;
+    if (!thumb_q_tail) thumb_q_tail = r;
+    thumb_q_len++;
+    pthread_cond_signal(&thumb_cv);
+    pthread_mutex_unlock(&thumb_mu);
+    return 1;
+}
+
+static void *thumb_worker(void *unused)
+{
+    (void)unused;
+    for (;;) {
+        pthread_mutex_lock(&thumb_mu);
+        while (!thumb_q_head && !thumb_stop)
+            pthread_cond_wait(&thumb_cv, &thumb_mu);
+        ThumbReq *r = thumb_q_head;
+        if (!r) { pthread_mutex_unlock(&thumb_mu); break; }
+        thumb_q_head = r->next;
+        if (!thumb_q_head) thumb_q_tail = NULL;
+        thumb_q_len--;
+        pthread_mutex_unlock(&thumb_mu);
+
+        cairo_surface_t *sf = NULL;
+        if (atomic_load_explicit(&g_thumb_gen, memory_order_relaxed) == r->gen) {
+            sf = thumb_cache_load(r->path, r->mtime, r->size, r->px);
+            if (!sf) {
+                sf = thumb_render(r->path, r->px);
+                if (sf) thumb_cache_save(r->path, r->mtime, r->size, r->px, sf);
+            }
+        }
+
+        ThumbRes *res = calloc(1, sizeof *res);
+        if (res) {
+            snprintf(res->path, sizeof res->path, "%s", r->path);
+            res->mtime = r->mtime;
+            res->size = r->size;
+            res->px = r->px;
+            res->gen = r->gen;
+            res->sf = sf;
+            pthread_mutex_lock(&thumb_mu);
+            res->next = NULL;
+            if (thumb_res_tail) thumb_res_tail->next = res;
+            else thumb_res_head = res;
+            thumb_res_tail = res;
+            unsigned char byte = 1;
+            if (thumb_wake[1] >= 0) (void)!write(thumb_wake[1], &byte, 1);
+            pthread_mutex_unlock(&thumb_mu);
+        } else if (sf) {
+            cairo_surface_destroy(sf);
+        }
+        free(r);
+    }
+    return NULL;
+}
+
+static void thumb_start(void)
+{
+    thumb_cache_init();
+    if (pipe2(thumb_wake, O_CLOEXEC | O_NONBLOCK) != 0) {
+        thumb_wake[0] = thumb_wake[1] = -1;
+        return;
+    }
+    for (unsigned i = 0; i < sizeof thumb_tid / sizeof thumb_tid[0]; i++)
+        if (pthread_create(&thumb_tid[i], NULL, thumb_worker, NULL) == 0)
+            thumb_started++;
+    if (!thumb_started) {
+        close(thumb_wake[0]);
+        close(thumb_wake[1]);
+        thumb_wake[0] = thumb_wake[1] = -1;
+    }
+}
+
+static void thumb_stop_worker(void)
+{
+    if (!thumb_started) return;
+    pthread_mutex_lock(&thumb_mu);
+    thumb_stop = 1;
+    pthread_cond_broadcast(&thumb_cv);
+    pthread_mutex_unlock(&thumb_mu);
+    for (int i = 0; i < thumb_started; i++)
+        pthread_join(thumb_tid[i], NULL);
+    thumb_started = 0;
+
+    pthread_mutex_lock(&thumb_mu);
+    while (thumb_q_head) {
+        ThumbReq *r = thumb_q_head;
+        thumb_q_head = r->next;
+        free(r);
+    }
+    thumb_q_tail = NULL;
+    thumb_q_len = 0;
+    while (thumb_res_head) {
+        ThumbRes *r = thumb_res_head;
+        thumb_res_head = r->next;
+        if (r->sf) cairo_surface_destroy(r->sf);
+        free(r);
+    }
+    thumb_res_tail = NULL;
+    pthread_mutex_unlock(&thumb_mu);
+
+    if (thumb_wake[0] >= 0) close(thumb_wake[0]);
+    if (thumb_wake[1] >= 0) close(thumb_wake[1]);
+    thumb_wake[0] = thumb_wake[1] = -1;
+}
+
+static void thumb_wake_drain(void)
+{
+    unsigned char buf[128];
+    while (read(thumb_wake[0], buf, sizeof buf) > 0) {}
+}
+
+/* Retry failed previews with growing gaps measured in paints, so off-screen
+ * icons stay cheap while a transient render failure can still recover. */
+static unsigned long long thumb_retry_delay(unsigned retries)
+{
+    unsigned shift = retries < 7 ? retries : 7;
+    return 4ULL << shift;
+}
+
+static int thumb_collect(App *a)
+{
+    int applied = 0;
+    unsigned gen = atomic_load_explicit(&g_thumb_gen, memory_order_relaxed);
+    unsigned long long frame = a->thumb_frame ? a->thumb_frame : 1;
+    for (;;) {
+        pthread_mutex_lock(&thumb_mu);
+        ThumbRes *r = thumb_res_head;
+        if (r) {
+            thumb_res_head = r->next;
+            if (!thumb_res_head) thumb_res_tail = NULL;
+        }
+        pthread_mutex_unlock(&thumb_mu);
+        if (!r) break;
+
+        if (r->gen == gen) {
+            for (int i = 0; i < THUMB_CACHE_MAX; i++) {
+                ThumbEnt *t = &a->thumbs[i];
+                if (t->state != 1 || t->gen != r->gen || t->px != r->px ||
+                    t->mtime != r->mtime || t->size != r->size ||
+                    strcmp(t->path, r->path))
+                    continue;
+                t->sf = r->sf;
+                r->sf = NULL;
+                t->failed = !t->sf;
+                if (t->failed) {
+                    t->retries++;
+                    t->retry_frame = frame + thumb_retry_delay(t->retries);
+                } else {
+                    t->retries = 0;
+                    t->retry_frame = 0;
+                }
+                t->state = 2;
+                t->used = ++a->thumb_clock;
+                applied = 1;
+                break;
+            }
+        }
+        if (r->sf) cairo_surface_destroy(r->sf);
+        free(r);
+    }
+    if (applied) all_mark(a);
+    return applied;
+}
+
+static cairo_surface_t *thumbnail_get(App *a, const DIcon *ic)
+{
+    if (!a || !ic || !ic->path || !thumb_started) return NULL;
+    if (ic->is_dir || ic->is_desktop) return NULL;
+    /* .iso files use the disc glyph, even though ffmpeg would accept them. */
+    if (strstr(ic->icon ? ic->icon : "", "cd-image") ||
+        strstr(ic->name ? ic->name : "", ".iso"))
+        return NULL;
+    const char *icon = ic->icon ? ic->icon : "";
+    if (!(strstr(icon, "image") || strstr(icon, "video") ||
+          strstr(icon, "pdf")))
+        return NULL;
+
+    int px = a->icon_size;
+    if (px < 16) px = 16;
+    if (px > 256) px = 256;
+    unsigned gen = atomic_load_explicit(&g_thumb_gen, memory_order_relaxed);
+    unsigned long long frame = a->thumb_frame ? a->thumb_frame : 1;
+
+    for (int i = 0; i < THUMB_CACHE_MAX; i++) {
+        ThumbEnt *t = &a->thumbs[i];
+        if (t->state == 2 && t->px == px && t->mtime == ic->mtime &&
+            t->size == ic->size && !strcmp(t->path, ic->path)) {
+            t->used = ++a->thumb_clock;
+            t->seen = frame;
+            if (t->failed && frame >= t->retry_frame) {
+                t->state = 1;
+                t->gen = gen;
+                t->failed = 0;
+                if (t->sf) {
+                    cairo_surface_destroy(t->sf);
+                    t->sf = NULL;
+                }
+                if (!thumb_submit(t->path, t->mtime, t->size, px, gen)) {
+                    t->state = 2;
+                    t->failed = 1;
+                    t->retries++;
+                    t->retry_frame = frame + thumb_retry_delay(t->retries);
+                }
+                return NULL;
+            }
+            return t->sf;
+        }
+    }
+    for (int i = 0; i < THUMB_CACHE_MAX; i++) {
+        ThumbEnt *t = &a->thumbs[i];
+        if (t->state == 1 && t->gen == gen && t->px == px &&
+            t->mtime == ic->mtime && t->size == ic->size &&
+            !strcmp(t->path, ic->path)) {
+            t->seen = frame;
+            return NULL; /* already queued; draw the fallback icon for now */
+        }
+    }
+
+    /* Prefer an empty slot, then a request from an old icon set, then a
+     * finished preview that is not visible in this paint. */
+    int slot = -1;
+    for (int i = 0; i < THUMB_CACHE_MAX; i++) {
+        ThumbEnt *t = &a->thumbs[i];
+        if (t->state == 0 || (t->state == 1 && t->gen != gen)) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        for (int i = 0; i < THUMB_CACHE_MAX; i++) {
+            ThumbEnt *t = &a->thumbs[i];
+            if (t->state != 2 || t->seen == frame) continue;
+            if (slot < 0 || t->used < a->thumbs[slot].used) slot = i;
+        }
+    }
+    if (slot < 0 && a->thumb_queued_this_frame < THUMB_NEW_PER_FRAME) {
+        for (int i = 0; i < THUMB_CACHE_MAX; i++) {
+            ThumbEnt *t = &a->thumbs[i];
+            if (t->state != 2) continue;
+            if (slot < 0 || t->used < a->thumbs[slot].used) slot = i;
+        }
+        if (slot >= 0) a->thumb_queued_this_frame++;
+    }
+    if (slot < 0) return NULL;
+
+    ThumbEnt *t = &a->thumbs[slot];
+    if (t->sf) cairo_surface_destroy(t->sf);
+    snprintf(t->path, sizeof t->path, "%s", ic->path);
+    t->mtime = ic->mtime;
+    t->size = ic->size;
+    t->px = px;
+    t->gen = gen;
+    t->state = 1;
+    t->failed = 0;
+    t->retries = 0;
+    t->retry_frame = 0;
+    t->sf = NULL;
+    t->used = ++a->thumb_clock;
+    t->seen = frame;
+    if (!thumb_submit(t->path, t->mtime, t->size, px, gen)) t->state = 0;
+    return NULL;
+}
+
+/* Previews occupy the same visual band as the built-in file glyphs. */
+static void thumbnail_draw(cairo_t *cr, cairo_surface_t *sf,
+                           double size, double x, double y)
+{
+    if (!sf) return;
+    int iw = cairo_image_surface_get_width(sf);
+    int ih = cairo_image_surface_get_height(sf);
+    if (iw <= 0 || ih <= 0) return;
+
+    double band_h = size * JTI_BODY_H / 48.0;
+    double scale = band_h / (double)ih;
+    double dw = (double)iw * scale;
+    if (dw > size) { scale = size / (double)iw; dw = size; }
+    double dh = (double)ih * scale;
+    double top = y + size * JTI_BODY_TOP / 48.0;
+
+    cairo_save(cr);
+    cairo_translate(cr, x + (size - dw) / 2.0, top + (band_h - dh) / 2.0);
+    cairo_scale(cr, scale, scale);
+    cairo_set_source_surface(cr, sf, 0, 0);
+    cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_BILINEAR);
+    cairo_paint(cr);
+    cairo_restore(cr);
+}
+
 /* Render the icon label once into a cached surface.  Rebuilding a
  * PangoLayout for every icon on every pointer-motion frame was the main
  * source of drag lag; a cached surface makes drawing just a composite. */
@@ -2398,7 +3024,6 @@ static void draw_icon(App *a, cairo_t *cr, Out *o, DIcon *ic,
         cairo_stroke(cr);
     }
 
-    icon_surface_for(a, ic);
     double ix = x + (cw - a->icon_size) / 2.0;  /* center icon in the cell */
     double iy = y + CELL_PAD_TOP;               /* same top as the old GTK version */
     if (open > 0.0) {
@@ -2412,19 +3037,27 @@ static void draw_icon(App *a, cairo_t *cr, Out *o, DIcon *ic,
             cairo_restore(cr);
             cairo_surface_destroy(sf);
         }
-    } else if (ic->sf) {
-        cairo_save(cr);
-        cairo_pattern_t *pat = cairo_pattern_create_for_surface(ic->sf);
-        cairo_matrix_t m;
-        double sc = (double)ic->sf_px / (double)a->icon_size;
-        cairo_matrix_init_scale(&m, sc, sc);
-        cairo_matrix_translate(&m, -ix, -iy);
-        cairo_pattern_set_matrix(pat, &m);
-        cairo_set_source(cr, pat);
-        cairo_rectangle(cr, ix, iy, a->icon_size, a->icon_size);
-        cairo_fill(cr);
-        cairo_pattern_destroy(pat);
-        cairo_restore(cr);
+    } else {
+        cairo_surface_t *thumb = thumbnail_get(a, ic);
+        if (thumb) {
+            thumbnail_draw(cr, thumb, a->icon_size, ix, iy);
+        } else {
+            icon_surface_for(a, ic);
+            if (ic->sf) {
+                cairo_save(cr);
+                cairo_pattern_t *pat = cairo_pattern_create_for_surface(ic->sf);
+                cairo_matrix_t m;
+                double sc = (double)ic->sf_px / (double)a->icon_size;
+                cairo_matrix_init_scale(&m, sc, sc);
+                cairo_matrix_translate(&m, -ix, -iy);
+                cairo_pattern_set_matrix(pat, &m);
+                cairo_set_source(cr, pat);
+                cairo_rectangle(cr, ix, iy, a->icon_size, a->icon_size);
+                cairo_fill(cr);
+                cairo_pattern_destroy(pat);
+                cairo_restore(cr);
+            }
+        }
     }
 
     /* cached label, horizontally centered to match the icon */
@@ -2604,6 +3237,9 @@ static void paint_out(cairo_t *cr, int w, int h, void *data)
 {
     Out *o = data;
     App *a = o->app;
+    /* One paint = one thumbnail working-set generation. */
+    a->thumb_frame++;
+    a->thumb_queued_this_frame = 0;
     cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
     cairo_paint(cr);
     cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
@@ -6634,7 +7270,7 @@ static int ctl_init(App *a)
         snprintf(addr.sun_path, sizeof addr.sun_path, "%s", a->ctl_path);
         if (connect(probe, (struct sockaddr *)&addr, sizeof addr) == 0) {
             close(probe);
-            return 0; /* another jtwpi owns the socket */
+            return 1; /* another live jtwpi already owns the socket */
         }
         close(probe);
         struct stat st;
@@ -6743,6 +7379,7 @@ int main(int argc, char **argv)
     a->xfer.fd = -1;
     a->clip_read.fd = -1;
     a->border_anim_enabled = 0;
+    a->thumb_frame = 1;
     a->accent = DEFAULT_ACCENT;
     a->accent_base_rgb = DEFAULT_ACCENT;
     jti_palette_set(&a->pal, a->accent);
@@ -6802,6 +7439,24 @@ int main(int argc, char **argv)
     a->desktop_dir = desktop_directory(a);
     mkdir(a->desktop_dir, 0755);
     state_load(a);
+
+    /* A second instance would draw a second copy of every desktop icon.
+     * ctl_init() returns 1 when a live control socket already exists; exit
+     * before creating any Wayland surfaces in that case. */
+    if (ctl_init(a) == 1) {
+        fprintf(stderr, "jtwpi: already running\n");
+        ctl_cleanup(a);
+        free(a->desktop_dir);
+        free(a->state_path);
+        free(a->opt_desktop);
+        free(g_state);
+        g_state = NULL;
+        g_nstate = g_cstate = 0;
+        free(a);
+        g_app = NULL;
+        return 0;
+    }
+
     a->show_icons = state_bool("general", "show_icons", 1);
     a->snap = state_bool("general", "snap", 1);
     a->icon_size = state_int("general", "icon_size", DEFAULT_ICON_SIZE);
@@ -6825,6 +7480,8 @@ int main(int argc, char **argv)
         return 1;
     }
 
+    thumb_start();
+
     a->xkb_ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
     for (int i = 0; i < a->n_outs; i++) {
         Out *o = &a->outs[i];
@@ -6839,18 +7496,17 @@ int main(int argc, char **argv)
                             o->scale, paint_out, o, &o->dirty);
     }
 
-    ctl_init(a);
     struct stat st;
     if (stat(a->desktop_dir, &st) == 0) a->dir_mtime = st.st_mtime;
 
     int wlfd = wl_display_get_fd(a->display);
     while (!a->quit) {
         wl_display_flush(a->display);
-        struct pollfd fds[20];
+        struct pollfd fds[24];
         int write_idx[16], n_write_fds = 0;
         int nfds = 0;
         fds[nfds].fd = wlfd; fds[nfds].events = POLLIN; nfds++;
-        int ctl_idx = -1, xfer_idx = -1, clip_idx = -1;
+        int ctl_idx = -1, xfer_idx = -1, clip_idx = -1, thumb_idx = -1;
         if (a->ctl_fd >= 0) {
             ctl_idx = nfds;
             fds[nfds].fd = a->ctl_fd; fds[nfds].events = POLLIN; nfds++;
@@ -6862,6 +7518,10 @@ int main(int argc, char **argv)
         if (a->clip_read.fd >= 0) {
             clip_idx = nfds;
             fds[nfds].fd = a->clip_read.fd; fds[nfds].events = POLLIN; nfds++;
+        }
+        if (thumb_wake[0] >= 0) {
+            thumb_idx = nfds;
+            fds[nfds].fd = thumb_wake[0]; fds[nfds].events = POLLIN; nfds++;
         }
         for (ClipWrite *w = a->clip_writes; w && n_write_fds < 16; w = w->next) {
             write_idx[n_write_fds++] = nfds;
@@ -6910,6 +7570,10 @@ int main(int argc, char **argv)
             short re = fds[write_idx[i]].revents;
             if (re & (POLLOUT | POLLERR | POLLHUP | POLLNVAL))
                 clip_write_poll(a, fds[write_idx[i]].fd);
+        }
+        if (thumb_idx >= 0 && (fds[thumb_idx].revents & POLLIN)) {
+            thumb_wake_drain();
+            thumb_collect(a);
         }
         /* Advance the hue wheel; accent_set() marks the outputs dirty so the
          * paint below picks up the new colour on the next frame callback. */
@@ -6988,6 +7652,11 @@ int main(int argc, char **argv)
         Out *o = &a->outs[i];
         if (o->menu) menu_destroy(o->menu);
         for (int k = 0; k < o->n; k++) icon_free(&o->icons[k]);
+    }
+    thumb_stop_worker();
+    for (int i = 0; i < THUMB_CACHE_MAX; i++) {
+        if (a->thumbs[i].sf) cairo_surface_destroy(a->thumbs[i].sf);
+        a->thumbs[i].sf = NULL;
     }
     ctl_cleanup(a);
     free(a->desktop_dir);

@@ -1,10 +1,10 @@
 CC      ?= cc
-PKGS    := wayland-client cairo pango pangocairo xkbcommon gio-unix-2.0
+PKGS    := wayland-client cairo pango pangocairo xkbcommon gio-unix-2.0 poppler-glib
 
 CFLAGS  ?= -march=native -O2 -g -flto -s
 CFLAGS  += -Wall -Wextra -Wno-unused-parameter -std=gnu11
-CFLAGS  += $(shell pkg-config --cflags $(PKGS))
-LDLIBS  += $(shell pkg-config --libs $(PKGS)) -lm
+CFLAGS  += $(shell pkg-config --cflags $(PKGS)) -pthread
+LDLIBS  += $(shell pkg-config --libs $(PKGS)) -lm -pthread
 
 PREFIX  ?= /usr/local
 BINDIR  ?= $(PREFIX)/bin

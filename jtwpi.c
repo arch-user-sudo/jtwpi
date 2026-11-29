@@ -2,8 +2,9 @@
  * jtwpi - a desktop icon layer for wlroots Wayland compositors
  *
  * Raw Wayland (zwlr_layer_shell_v1) + Cairo + Pango + xkbcommon.  No GTK,
- * no gtk-layer-shell, no GIO, no icon themes: icons are drawn with the same
+ * no gtk-layer-shell, no icon themes: icons are drawn with the same
  * built-in Cairo set as jtfiles (see jticons.h) and follow the shared accent.
+ * GIO is used only for MIME detection and default-application handling.
  *
  * Build: make
  * Run:   ./jtwpi                       desktop layer
@@ -28,6 +29,8 @@
 
 #include <cairo.h>
 #include <pango/pangocairo.h>
+#include <gio/gio.h>
+#include <gio/gdesktopappinfo.h>
 #include <xkbcommon/xkbcommon.h>
 
 #include <ctype.h>
@@ -92,8 +95,14 @@
 
 #define MAX_OUTPUTS   8
 #define MAX_ICONS     1024
-#define MAX_MENU_ITEMS 32
+#define MAX_MENU_ITEMS 320
 #define MENU_INSET    5
+
+#define A_APP_BASE 1000
+#define A_APP_MAX  1300
+#define DEFAULT_APP_MAX 64
+#define APP_CHOICE_MAX (A_APP_MAX - A_APP_BASE)
+#define APP_CHOICE_ROWS 9
 #define NBUFS         2
 
 #define BTN_LEFT  0x110
@@ -113,8 +122,11 @@ enum {
     ACT_NONE, ACT_OPEN, ACT_CUT, ACT_COPY, ACT_PASTE, ACT_RENAME,
     ACT_TRASH, ACT_DELETE, ACT_PROPERTIES, ACT_NEW_FOLDER,
     ACT_NEW_LAUNCHER, ACT_ARRANGE, ACT_SNAP, ACT_TOGGLE_ICONS,
-    ACT_REFRESH, ACT_OPEN_FOLDER, ACT_SIZE
+    ACT_REFRESH, ACT_OPEN_FOLDER, ACT_CHOOSE_DEFAULT, ACT_SIZE
 };
+
+/* Negative action ids for submenus, so they can never collide with ACT_*. */
+enum { SUB_SIZE = -1, SUB_OPENWITH = -2 };
 
 /* Filesystem operation kinds, shared with the re-exec'd progress children. */
 enum { XOP_COPY = 0, XOP_MOVE = 1, XOP_TRASH = 2, XOP_DELETE = 3 };
@@ -169,6 +181,19 @@ typedef struct {
     char label_name[256];           /* name the label was rendered for */
 } DIcon;
 
+typedef struct {
+    char name[128];
+    char exec[512];
+    char icon[64];
+    char id[160];
+    char mime[2048];
+} AppEnt;
+
+typedef struct {
+    char mime[128];
+    char id[160];
+} DefaultApp;
+
 typedef enum { MI_ACTION, MI_SEP, MI_SUB, MI_CHECK } MenuKind;
 
 typedef struct {
@@ -191,21 +216,26 @@ struct Menu {
     Surf surf;
     Menu *sub;              /* currently-open submenu */
     int configured, open, done, x, y, w, h;
+    int max_h;              /* optional visible-height cap */
+    int content_h, max_scroll, scroll;
     MenuItem items[MAX_MENU_ITEMS];
     int n, hover, dirty;
     double popup_anim_start; /* start time of the popup border lap */
     int popup_anim_active;
 };
 
-typedef enum { DLG_TEXT, DLG_INFO, DLG_CONFIRM } DialogKind;
+typedef enum { DLG_TEXT, DLG_INFO, DLG_CONFIRM, DLG_CHOOSE_APP } DialogKind;
 
 struct Dialog {
     DialogKind kind;
     Out *out;                       /* originating output for callbacks */
     char title[96], prompt[192], text[512], info[2048];
+    char path[PATH_MAX];
     int cursor;
     int ok_id;
     void (*on_ok)(Out *o, const char *text, int id);
+    int choices[APP_CHOICE_MAX], nchoices, selected, first;
+    int launch_after;
 };
 
 /* A generic xdg_toplevel wrapping jtwpi's existing Surf/Buf paint engine.
@@ -397,6 +427,12 @@ struct App {
     char clip[64][PATH_MAX];
     int n_clip, clip_cut;
 
+    /* Installed applications and remembered default-app choices. */
+    AppEnt apps[APP_CHOICE_MAX];
+    int n_apps;
+    DefaultApp defaults[DEFAULT_APP_MAX];
+    int n_defaults;
+
     /* Basenames created by the last paste/drop.  Re-applied after every icon
      * rescan until the user selects something, so background refreshes cannot
      * wipe the highlight on newly created desktop icons. */
@@ -441,9 +477,14 @@ static void post_sel_apply(Out *o);
 static void out_relayout(Out *o, int reflow_auto);
 static void menu_close(Menu *m);
 static void menu_close_root(Out *o);
+static void menu_destroy(Menu *m);
 static void menu_open(Out *o, int x, int y, int on_icon);
-static void menu_open_size_sub(Out *o, Menu *parent, int idx, int x, int y);
+static void menu_open_sub(Out *o, Menu *parent, int idx, int x, int y);
+static void menu_scroll_by(Menu *m, int delta);
+static void menu_scroll_into_view(Menu *m, int idx);
+static Menu *menu_find_surface_r(Menu *m, struct wl_surface *s);
 static void action_run(Out *o, int id, int arg);
+static void status_set(App *a, const char *fmt, ...);
 static int surf_draw(App *a, Surf *s, int w, int h, int scale,
                      void (*paint)(cairo_t *, int, int, void *), void *data,
                      int *dirty_flag);
@@ -476,6 +517,13 @@ static void dnd_icon_destroy(App *a);
 static void dnd_begin(App *a, Out *o);
 static void dialog_close(void);
 static void dialog_key(xkb_keysym_t sym);
+static void dialog_commit(void);
+static void dialog_choice_move(int delta);
+static void dialog_open(Out *o, DialogKind kind, const char *title,
+                        const char *prompt, const char *initial,
+                        const char *info, int ok_id,
+                        void (*on_ok)(Out *, const char *, int));
+static void default_app_put(App *a, const char *mime, const char *id);
 static void xfer_poll(App *a);
 static void xfer_finish(App *a, int code);
 static void fs_op_start(App *a, int op, char (*paths)[PATH_MAX], int n);
@@ -1393,6 +1441,16 @@ static void state_load(App *a)
         *eq = 0;
         char *k = line, *v = eq + 1;
         trim(k); trim(v);
+        if (!sec[0] && !strcmp(k, "default")) {
+            /* default=<mime>=<desktop-id>, same format jtfiles uses. */
+            char pair[384];
+            snprintf(pair, sizeof pair, "%s", v);
+            char *mid = strchr(pair, '=');
+            if (mid) {
+                *mid = 0;
+                default_app_put(a, pair, mid + 1);
+            }
+        }
         state_set(sec, k, v);
     }
     fclose(f);
@@ -1415,7 +1473,9 @@ static void state_save(App *a)
     char v[64], sec[200];
     const char *show = a->show_icons ? "true" : "false";
     const char *snap = a->snap ? "true" : "false";
-    fprintf(f, "[general]\n");
+    for (int i = 0; i < a->n_defaults; i++)
+        fprintf(f, "default=%s=%s\n", a->defaults[i].mime, a->defaults[i].id);
+    fprintf(f, "\n[general]\n");
     fprintf(f, "show_icons=%s\n", show);
     fprintf(f, "snap=%s\n", snap);
     fprintf(f, "icon_size=%d\n", a->icon_size);
@@ -1449,6 +1509,371 @@ static void state_save(App *a)
     }
     fclose(f);
     rename(tmp, path);
+}
+
+/* ---- Open with / default applications ------------------------------------ */
+
+/* Ask GIO (shared-mime-info globs + magic + aliases), exactly like Nemo.
+ * The extension/magic fallback is only used when GIO cannot inspect the
+ * path at all; it is deliberately small. */
+static const char *mime_for(const char *name)
+{
+    static char mime[128];
+    mime[0] = '\0';
+    if (name && *name) {
+        GFile *file = g_file_new_for_path(name);
+        GError *err = NULL;
+        GFileInfo *info = g_file_query_info(file,
+            G_FILE_ATTRIBUTE_STANDARD_CONTENT_TYPE, G_FILE_QUERY_INFO_NONE,
+            NULL, &err);
+        if (info) {
+            const char *ct = g_file_info_get_content_type(info);
+            if (ct && *ct) snprintf(mime, sizeof mime, "%s", ct);
+            g_object_unref(info);
+        }
+        if (err) g_clear_error(&err);
+        g_object_unref(file);
+    }
+    if (!mime[0]) {
+        const char *dot = name ? strrchr(name, '.') : NULL;
+        if (dot) {
+            const char *e = dot + 1;
+            static const struct { const char *ext, *mime; } m[] = {
+                { "png", "image/png" }, { "jpg", "image/jpeg" },
+                { "jpeg", "image/jpeg" }, { "gif", "image/gif" },
+                { "webp", "image/webp" }, { "svg", "image/svg+xml" },
+                { "mp4", "video/mp4" }, { "mkv", "video/x-matroska" },
+                { "webm", "video/webm" }, { "mp3", "audio/mpeg" },
+                { "flac", "audio/flac" }, { "wav", "audio/x-wav" },
+                { "pdf", "application/pdf" }, { "txt", "text/plain" },
+                { "md", "text/plain" }, { "html", "text/html" },
+                { "zip", "application/zip" },
+                { "xopp", "application/x-xopp" }, { "xoj", "application/x-xoj" },
+                { "xojpp", "application/x-xojpp" }, { "xopt", "application/x-xopt" },
+            };
+            for (size_t i = 0; i < sizeof m / sizeof m[0]; i++)
+                if (!strcasecmp(e, m[i].ext)) {
+                    snprintf(mime, sizeof mime, "%s", m[i].mime);
+                    break;
+                }
+        }
+        if (!mime[0] && name && *name) {
+            unsigned char head[8] = { 0 };
+            int fd = open(name, O_RDONLY | O_CLOEXEC);
+            if (fd >= 0) {
+                ssize_t n = read(fd, head, sizeof head);
+                close(fd);
+                if (n >= 5 && !memcmp(head, "%PDF-", 5))
+                    snprintf(mime, sizeof mime, "application/pdf");
+                else if (n >= 8 && !memcmp(head, "\211PNG\r\n\032\n", 8))
+                    snprintf(mime, sizeof mime, "image/png");
+                else if (n >= 3 && head[0] == 0xff && head[1] == 0xd8 &&
+                         head[2] == 0xff)
+                    snprintf(mime, sizeof mime, "image/jpeg");
+            }
+        }
+        if (!mime[0]) snprintf(mime, sizeof mime, "application/octet-stream");
+    }
+    return mime;
+}
+
+/* GIO owns the XDG application list: it honours XDG_DATA_DIRS, localised
+ * names, Hidden/TryExec, and user overrides by desktop id.  NoDisplay apps
+ * are intentionally kept here: GIO and Nemo include them in Open with. */
+static void apps_load(App *a)
+{
+    a->n_apps = 0;
+    GList *list = g_app_info_get_all();
+    for (GList *it = list; it && a->n_apps < APP_CHOICE_MAX; it = it->next) {
+        GAppInfo *info = it->data;
+        const char *id = g_app_info_get_id(info);
+        const char *name = g_app_info_get_name(info);
+        const char *exec = g_app_info_get_executable(info);
+        if (!id || !*id || !name || !*name || !exec || !*exec) continue;
+        const char *icon = "", *mime = "";
+        if (G_IS_DESKTOP_APP_INFO(info)) {
+            GDesktopAppInfo *desktop = G_DESKTOP_APP_INFO(info);
+            const char *v = g_desktop_app_info_get_string(desktop, "Icon");
+            if (v) icon = v;
+            v = g_desktop_app_info_get_string(desktop, "MimeType");
+            if (v) mime = v;
+        }
+        AppEnt *ap = &a->apps[a->n_apps++];
+        memset(ap, 0, sizeof *ap);
+        snprintf(ap->name, sizeof ap->name, "%s", name);
+        snprintf(ap->exec, sizeof ap->exec, "%s", exec);
+        snprintf(ap->icon, sizeof ap->icon, "%s", icon);
+        snprintf(ap->id, sizeof ap->id, "%s", id);
+        snprintf(ap->mime, sizeof ap->mime, "%s", mime);
+    }
+    g_list_free_full(list, g_object_unref);
+}
+
+/* GIO handles Exec field codes, quoting, Terminal=true, DBusActivatable and
+ * launch errors, so we never interpret Exec= ourselves. */
+static void launch_app(App *a, int index, const char *path)
+{
+    if (index < 0 || index >= a->n_apps) return;
+    AppEnt *ap = &a->apps[index];
+    GDesktopAppInfo *info = g_desktop_app_info_new(ap->id);
+    if (!info) {
+        status_set(a, "Cannot open with %s: application is unavailable",
+                   ap->name);
+        return;
+    }
+    GError *err = NULL;
+    GFile *file = path && *path ? g_file_new_for_path(path) : NULL;
+    GList *files = file ? g_list_append(NULL, file) : NULL;
+    gboolean ok = g_app_info_launch(G_APP_INFO(info), files, NULL, &err);
+    if (file) {
+        g_object_unref(file);
+        g_list_free(files);
+    }
+    g_object_unref(info);
+    if (!ok) {
+        if (err) {
+            status_set(a, "Cannot open with %s: %s", ap->name, err->message);
+            g_clear_error(&err);
+        } else {
+            status_set(a, "Cannot open with %s", ap->name);
+        }
+        return;
+    }
+    status_set(a, "Opening with %s", ap->name);
+}
+
+static void default_app_put(App *a, const char *mime, const char *id)
+{
+    if (!mime || !mime[0] || !id || !id[0]) return;
+    for (int i = 0; i < a->n_defaults; i++) {
+        if (!strcmp(a->defaults[i].mime, mime)) {
+            snprintf(a->defaults[i].id, sizeof a->defaults[i].id, "%s", id);
+            return;
+        }
+    }
+    if (a->n_defaults >= DEFAULT_APP_MAX) return;
+    snprintf(a->defaults[a->n_defaults].mime,
+             sizeof a->defaults[a->n_defaults].mime, "%s", mime);
+    snprintf(a->defaults[a->n_defaults].id,
+             sizeof a->defaults[a->n_defaults].id, "%s", id);
+    a->n_defaults++;
+}
+
+static int find_app_by_id(App *a, const char *id)
+{
+    if (!id || !id[0]) return -1;
+    for (int i = 0; i < a->n_apps; i++)
+        if (!strcmp(a->apps[i].id, id)) return i;
+    return -1;
+}
+
+static void default_app_set(App *a, const char *mime, const char *id)
+{
+    default_app_put(a, mime, id);
+    /* Write the desktop-wide association too, so Nemo/GIO see the same
+     * default.  Our own state stays as a fallback if GIO is unavailable. */
+    GDesktopAppInfo *info = g_desktop_app_info_new(id);
+    if (info) {
+        GError *err = NULL;
+        g_app_info_set_as_default_for_type(G_APP_INFO(info), mime, &err);
+        if (err) g_clear_error(&err);
+        g_object_unref(info);
+    }
+    state_save(a);
+}
+
+static const char *default_app_id(App *a, const char *mime)
+{
+    static char system[160];
+    system[0] = '\0';
+    if (!mime || !mime[0]) return "";
+    for (int i = 0; i < a->n_defaults; i++) {
+        if (strcmp(a->defaults[i].mime, mime)) continue;
+        const char *id = a->defaults[i].id;
+        /* Forget stale remembered defaults instead of failing to open. */
+        GDesktopAppInfo *info = g_desktop_app_info_new(id);
+        if (info) {
+            g_object_unref(info);
+            return id;
+        }
+        break;
+    }
+    GAppInfo *info = g_app_info_get_default_for_type(mime, FALSE);
+    if (info) {
+        const char *id = g_app_info_get_id(info);
+        if (id && *id) snprintf(system, sizeof system, "%s", id);
+        g_object_unref(info);
+    }
+    return system;
+}
+
+/* Add an app GIO knows about but our metadata list did not (rare). */
+static int app_ensure(App *a, GAppInfo *info)
+{
+    const char *id = g_app_info_get_id(info);
+    if (!id || !*id) return -1;
+    int index = find_app_by_id(a, id);
+    if (index >= 0) return index;
+    if (a->n_apps >= APP_CHOICE_MAX) return -1;
+    AppEnt *ap = &a->apps[a->n_apps++];
+    memset(ap, 0, sizeof *ap);
+    snprintf(ap->id, sizeof ap->id, "%s", id);
+    const char *v = g_app_info_get_name(info);
+    if (v) snprintf(ap->name, sizeof ap->name, "%s", v);
+    v = g_app_info_get_executable(info);
+    if (v) snprintf(ap->exec, sizeof ap->exec, "%s", v);
+    if (G_IS_DESKTOP_APP_INFO(info)) {
+        GDesktopAppInfo *desktop = G_DESKTOP_APP_INFO(info);
+        v = g_desktop_app_info_get_string(desktop, "Icon");
+        if (v) snprintf(ap->icon, sizeof ap->icon, "%s", v);
+        v = g_desktop_app_info_get_string(desktop, "MimeType");
+        if (v) snprintf(ap->mime, sizeof ap->mime, "%s", v);
+    }
+    return a->n_apps - 1;
+}
+
+/* 4 = exact/alias declaration, 3 = "type / *" wildcard, 2 = legacy generic,
+ * 1 = GIO-associated with no declared MimeType, 0 = unrelated. */
+static int app_mime_rank(const AppEnt *ap, const char *mime)
+{
+    if (!ap || !mime || !mime[0]) return 0;
+    if (!ap->mime[0]) return 1;
+    char list[2048];
+    snprintf(list, sizeof list, "%s", ap->mime);
+    char *save = NULL;
+    int best = 0;
+    for (char *tok = strtok_r(list, ";", &save); tok;
+         tok = strtok_r(NULL, ";", &save)) {
+        while (isspace((unsigned char)*tok)) tok++;
+        char *end = tok + strlen(tok);
+        while (end > tok && isspace((unsigned char)end[-1])) *--end = '\0';
+        if (!*tok) continue;
+        size_t len = strlen(tok);
+        if (!strcmp(tok, "*/*")) {
+            if (best < 2) best = 2;
+        } else if (len > 2 && tok[len - 2] == '/' && tok[len - 1] == '*') {
+            size_t type = strcspn(mime, "/");
+            if (type && !strncmp(tok, mime, type) && tok[type] == '/' &&
+                tok[type + 1] == '*' && tok[type + 2] == '\0' && best < 3)
+                best = 3;
+        } else if (!strcasecmp(tok, mime) ||
+                   g_content_type_equals(mime, tok)) {
+            best = 4;
+        }
+    }
+    return best;
+}
+
+static int choice_has(const int *v, int n, int index)
+{
+    for (int i = 0; i < n; i++) if (v[i] == index) return 1;
+    return 0;
+}
+
+static int choice_score(const App *a, int index, const char *mime,
+                        const char *def)
+{
+    int score = app_mime_rank(&a->apps[index], mime);
+    if (def && a->apps[index].id[0] && !strcmp(a->apps[index].id, def))
+        score = 5;
+    return score;
+}
+
+/* Insertion sort keeps the default first, then exact matches, then the rest,
+ * each bucket ordered by display name like Nemo's application_compare. */
+static void choices_sort(App *a, int *v, int n, const char *mime,
+                         const char *def)
+{
+    for (int i = 1; i < n; i++) {
+        int cur = v[i], j = i;
+        while (j > 0) {
+            int prev = v[j - 1];
+            int sc = choice_score(a, cur, mime, def);
+            int sp = choice_score(a, prev, mime, def);
+            int before = sc > sp || (sc == sp &&
+                g_utf8_collate(a->apps[cur].name, a->apps[prev].name) < 0);
+            if (!before) break;
+            v[j] = prev;
+            j--;
+        }
+        v[j] = cur;
+    }
+}
+
+static int app_choices_for_mime(App *a, const char *mime, int *out, int max)
+{
+    if (!a->n_apps) apps_load(a);
+    if (!mime || !mime[0] || max <= 0) return 0;
+    int n = 0;
+    const char *def = default_app_id(a, mime);
+    GList *list = g_app_info_get_all_for_type(mime);
+    for (GList *it = list; it && n < max; it = it->next) {
+        int index = app_ensure(a, it->data);
+        if (index >= 0 && !choice_has(out, n, index)) out[n++] = index;
+    }
+    g_list_free_full(list, g_object_unref);
+    for (int i = 0; i < a->n_apps && n < max; i++) {
+        /* Empty MimeType only counts when GIO associated the app above. */
+        if (!a->apps[i].mime[0] ||
+            app_mime_rank(&a->apps[i], mime) <= 0) continue;
+        if (!choice_has(out, n, i)) out[n++] = i;
+    }
+    choices_sort(a, out, n, mime, def);
+    return n;
+}
+
+static void dialog_fill_app_choices(App *a, Dialog *d, const char *mime)
+{
+    int current = find_app_by_id(a, default_app_id(a, mime));
+    d->nchoices = app_choices_for_mime(a, mime, d->choices, APP_CHOICE_MAX);
+    for (int i = 0; i < d->nchoices; i++) {
+        if (d->choices[i] != current) continue;
+        d->selected = i;
+        break;
+    }
+    if (d->selected < 0 && d->nchoices > 0) d->selected = 0;
+}
+
+static void choose_default_dialog(Out *o, const char *path, int launch_after)
+{
+    if (!path || !*path) return;
+    App *a = o->app;
+    if (!a->n_apps) apps_load(a);
+    const char *mime = mime_for(path);
+    char title[128];
+    snprintf(title, sizeof title, "Default app for %s", path_base(path));
+    dialog_open(o, DLG_CHOOSE_APP, title, mime, NULL, NULL, 0, NULL);
+
+    Dialog *d = a->dialog;
+    d->launch_after = launch_after;
+    snprintf(d->path, sizeof d->path, "%s", path);
+    dialog_fill_app_choices(a, d, mime);
+    if (d->nchoices == 0)
+        status_set(a, "No compatible applications found");
+    a->dlg_win.dirty = 1;
+}
+
+static void open_default_or_choose(Out *o, const char *path)
+{
+    if (!path || !*path) return;
+    App *a = o->app;
+    if (!a->n_apps) apps_load(a);
+    const char *mime = mime_for(path);
+    const char *id = default_app_id(a, mime);
+    if (id[0]) {
+        int index = find_app_by_id(a, id);
+        if (index >= 0) {
+            launch_app(a, index, path);
+            return;
+        }
+    }
+    int choices[APP_CHOICE_MAX];
+    if (app_choices_for_mime(a, mime, choices, APP_CHOICE_MAX) > 0) {
+        choose_default_dialog(o, path, 1);
+        return;
+    }
+    const char *av[] = { "xdg-open", path, NULL };
+    spawn_detached(av);
 }
 
 /* ---- desktop directory and entries -------------------------------------- */
@@ -2304,30 +2729,73 @@ static void menu_measure(App *a, Menu *m)
     cairo_destroy(mc);
     cairo_surface_destroy(ms);
     m->w = (int)ceil(w + 14.0);
-    m->h = 10;
+    int content = 10;
     for (int i = 0; i < m->n; i++)
-        m->h += m->items[i].kind == MI_SEP ? 9 : 26;
-    (void)a;
+        content += m->items[i].kind == MI_SEP ? 9 : 26;
+    m->content_h = content;
+    int max_h = m->max_h > 0 ? m->max_h : 640;
+    if (a && a->n_outs > 0) {
+        int room = a->outs[0].height - 48;
+        if (room > 0 && room < max_h) max_h = room;
+    }
+    m->h = content > max_h ? max_h : content;
+    m->max_scroll = content - m->h;
+    if (m->max_scroll < 0) m->max_scroll = 0;
+    if (m->max_scroll > 0) m->w += 12;   /* room for the scrollbar */
+    if (m->scroll > m->max_scroll) m->scroll = m->max_scroll;
 }
 
-/* Y offset of item idx relative to the menu's top edge. */
+static void menu_scroll_by(Menu *m, int delta)
+{
+    if (!m || m->max_scroll <= 0) return;
+    int next = m->scroll + delta;
+    if (next < 0) next = 0;
+    if (next > m->max_scroll) next = m->max_scroll;
+    if (next == m->scroll) return;
+    m->scroll = next;
+    m->dirty = 1;
+}
+
+static void menu_scroll_into_view(Menu *m, int idx)
+{
+    if (!m || m->max_scroll <= 0 || idx < 0 || idx >= m->n) return;
+    int y0 = 5, y1 = 5;
+    for (int i = 0; i <= idx && i < m->n; i++) {
+        y1 = y0 + (m->items[i].kind == MI_SEP ? 9 : 26);
+        y0 = y1;
+    }
+    y0 = 5;
+    for (int i = 0; i < idx; i++)
+        y0 += m->items[i].kind == MI_SEP ? 9 : 26;
+    int top = m->scroll, bottom = top + m->h;
+    if (y0 < top + 6) menu_scroll_by(m, y0 - top - 6);
+    else if (y1 > bottom) menu_scroll_by(m, y1 - bottom + 6);
+}
+
+/* Y offset of item idx relative to the menu's visible top edge. */
 static int menu_item_offset_y(Menu *m, int idx)
 {
     int y = 5;
     for (int i = 0; i < idx && i < m->n; i++)
         y += m->items[i].kind == MI_SEP ? 9 : 26;
+    y -= m->scroll;
+    if (y < 0) y = 0;
+    if (y > m->h - 20) y = m->h - 20;
     return y;
 }
 
 static int menu_hit(Menu *m, double mx, double my)
 {
-    /* Hitboxes match the drawn rows: 5px inset, no vertical overlap. */
+    /* Hit testing follows what is drawn: convert the viewport y into
+     * content-space y using the same offset as paint_menu(). */
     if (mx < MENU_INSET || my < MENU_INSET ||
         mx > m->w - MENU_INSET || my > m->h - MENU_INSET) return -1;
+    int vy = (int)my + m->scroll;
     int cy = MENU_INSET;
     for (int i = 0; i < m->n; i++) {
         int hh = m->items[i].kind == MI_SEP ? 9 : 26;
-        if (my >= cy && my < cy + hh) return i;
+        if (vy >= cy && vy < cy + hh)
+            return m->items[i].kind == MI_SEP ? -1 : i;
         cy += hh;
     }
     return -1;
@@ -2387,21 +2855,27 @@ static void paint_menu(cairo_t *cr, int w, int h, void *data)
                       popup_progress);
     }
 
-    int cy = 5;
+    /* Only the rows scroll; the popup frame and the scrollbar stay put. */
+    cairo_save(cr);
+    jti_rounded_rect(cr, 1, 1, m->w - 2, m->h - 2, 7);
+    cairo_clip(cr);
+    int cy = 5 - m->scroll;
+    double right = m->w - (m->max_scroll > 0 ? 16.0 : 0.0);
     for (int i = 0; i < m->n; i++) {
         MenuItem *it = &m->items[i];
         int hh = it->kind == MI_SEP ? 9 : 26;
+        if (cy + hh < 0 || cy > m->h) { cy += hh; continue; }
         if (it->kind == MI_SEP) {
             jti_rgba(cr, a->pal.fg, 0.09);
             cairo_set_line_width(cr, 1);
             cairo_move_to(cr, 8, cy + 4);
-            cairo_line_to(cr, m->w - 8, cy + 4);
+            cairo_line_to(cr, right - 8, cy + 4);
             cairo_stroke(cr);
         } else {
             int hot = i == m->hover && it->enabled;
             if (hot) {
                 jti_rgba(cr, a->pal.accent, 0.28);
-                jti_rounded_rect(cr, 5, cy, m->w - 10, hh, 4);
+                jti_rounded_rect(cr, 5, cy, right - 10, hh, 4);
                 cairo_fill(cr);
             }
             unsigned col = it->enabled ? (hot ? a->pal.fg : 0xE8E8E8)
@@ -2423,18 +2897,39 @@ static void paint_menu(cairo_t *cr, int w, int h, void *data)
                           lx, cy + 5, JTI_ALIGN_LEFT, 0.0);
             if (it->shortcut[0])
                 jti_text_draw(cr, it->shortcut, 11, 400, a->pal.faint, 0.9,
-                              m->w - (it->kind == MI_SUB ? 30 : 14), cy + 6,
+                              right - (it->kind == MI_SUB ? 30 : 14), cy + 6,
                               JTI_ALIGN_RIGHT, 0.0);
             if (it->kind == MI_SUB) {
                 jti_rgba(cr, col, 0.9);
-                cairo_move_to(cr, m->w - 15, cy + 9);
-                cairo_line_to(cr, m->w - 10, cy + 13);
-                cairo_line_to(cr, m->w - 15, cy + 17);
+                cairo_move_to(cr, right - 15, cy + 9);
+                cairo_line_to(cr, right - 10, cy + 13);
+                cairo_line_to(cr, right - 15, cy + 17);
                 cairo_close_path(cr);
                 cairo_fill(cr);
             }
         }
         cy += hh;
+    }
+    cairo_restore(cr);
+
+    if (m->max_scroll > 0) {
+        double tx = m->w - 8.0, y0 = 8.0, y1 = m->h - 8.0;
+        if (y1 > y0) {
+            jti_rgba(cr, a->pal.fg, 0.10);
+            cairo_set_line_width(cr, 3);
+            cairo_move_to(cr, tx, y0);
+            cairo_line_to(cr, tx, y1);
+            cairo_stroke(cr);
+            double th = (y1 - y0) * (double)m->h / (double)m->content_h;
+            if (th < 24.0) th = 24.0;
+            if (th > y1 - y0) th = y1 - y0;
+            double ty = y0 + ((y1 - y0) - th) * m->scroll / m->max_scroll;
+            jti_rgba(cr, a->pal.accent, 0.75);
+            cairo_set_line_width(cr, 3);
+            cairo_move_to(cr, tx, ty);
+            cairo_line_to(cr, tx, ty + th);
+            cairo_stroke(cr);
+        }
     }
 }
 
@@ -2488,6 +2983,13 @@ static void menu_close_root(Out *o)
     Menu *root = o->menu;
     o->menu = NULL;
     menu_destroy(root);
+}
+
+static Menu *menu_find_surface_r(Menu *m, struct wl_surface *s)
+{
+    if (!m) return NULL;
+    if (m->surf.wl == s) return m;
+    return menu_find_surface_r(m->sub, s);
 }
 
 /* ---- shm buffers and surfaces -------------------------------------------- */
@@ -2739,6 +3241,10 @@ static Menu *menu_create(Out *o, int x, int y, Menu *parent, int parent_idx)
 static void menu_show(Menu *m)
 {
     if (!m) return;
+    m->max_h = 0;
+    if (m->parent && m->parent_idx >= 0 && m->parent_idx < m->parent->n &&
+        m->parent->items[m->parent_idx].id == SUB_OPENWITH)
+        m->max_h = 420;
     menu_measure(m->app, m);
     Out *o = m->out;   /* kept for the layer-shell popup association below */
     (void)o;
@@ -2780,22 +3286,69 @@ static void menu_show(Menu *m)
     m->dirty = 1;
 }
 
-/* Open the size submenu for item idx of parent.
- * x,y are coordinates relative to the parent popup's surface. */
-static void menu_open_size_sub(Out *o, Menu *parent, int idx, int x, int y)
+static DIcon *first_selected_icon(Out *o)
 {
-    if (parent->items[idx].sub) return;
+    if (!o) return NULL;
+    for (int i = 0; i < o->n; i++)
+        if (o->icons[i].selected) return &o->icons[i];
+    return NULL;
+}
+
+/* Open the submenu for item idx of parent.
+ * x,y are coordinates relative to the parent popup's surface. */
+static void menu_open_sub(Out *o, Menu *parent, int idx, int x, int y)
+{
+    if (idx < 0 || idx >= parent->n || parent->items[idx].sub) return;
+    int id = parent->items[idx].id;
     Menu *sub = menu_create(o, x, y, parent, idx);
     if (!sub) return;
-    static const int sizes[] = { 32, 48, 64, 96, 128 };
-    for (unsigned i = 0; i < sizeof sizes / sizeof sizes[0]; i++) {
-        MenuItem *it = mitem(sub, MI_CHECK, ACT_SIZE, NULL, NULL, NULL, 1);
-        snprintf(it->label, sizeof it->label, "%d px", sizes[i]);
-        it->id = ACT_SIZE;
-        it->checked = sizes[i] == g_app->icon_size;
-        /* encode the size in the shortcut field so the action can read it */
-        snprintf(it->shortcut, sizeof it->shortcut, "%d", sizes[i]);
+
+    if (id == SUB_SIZE) {
+        static const int sizes[] = { 32, 48, 64, 96, 128 };
+        for (unsigned i = 0; i < sizeof sizes / sizeof sizes[0]; i++) {
+            MenuItem *it = mitem(sub, MI_CHECK, ACT_SIZE, NULL, NULL, NULL, 1);
+            snprintf(it->label, sizeof it->label, "%d px", sizes[i]);
+            it->id = ACT_SIZE;
+            it->checked = sizes[i] == g_app->icon_size;
+            /* encode the size in the shortcut field so the action can read it */
+            snprintf(it->shortcut, sizeof it->shortcut, "%d", sizes[i]);
+        }
+    } else if (id == SUB_OPENWITH) {
+        App *a = o->app;
+        DIcon *ic = first_selected_icon(o);
+        const char *path = ic ? ic->path : NULL;
+        const char *mime = path ? mime_for(path) : "";
+        int current = path ? find_app_by_id(a, default_app_id(a, mime)) : -1;
+        int choices[APP_CHOICE_MAX];
+        int count = path ? app_choices_for_mime(a, mime, choices,
+                                                APP_CHOICE_MAX) : 0;
+        Menu tmp;
+        memset(&tmp, 0, sizeof tmp);
+        for (int i = 0; i < count && tmp.n < MAX_MENU_ITEMS - 2; i++) {
+            int index = choices[i];
+            char label[96];
+            snprintf(label, sizeof label, "%s%s", a->apps[index].name,
+                     index == current ? " (default)" : "");
+            MenuItem *ap = mitem(&tmp, MI_ACTION, A_APP_BASE + index,
+                                 label, "", a->apps[index].icon, 1);
+            if (ap) snprintf(ap->icon, sizeof ap->icon, "%s",
+                             a->apps[index].icon);
+        }
+        if (!tmp.n) {
+            mitem(&tmp, MI_ACTION, ACT_CHOOSE_DEFAULT,
+                  "Default application", "", NULL, path != NULL);
+        } else {
+            msep(&tmp);
+            mitem(&tmp, MI_ACTION, ACT_CHOOSE_DEFAULT,
+                  "Choose default app...", "", NULL, path != NULL);
+        }
+        memcpy(sub->items, tmp.items, (size_t)tmp.n * sizeof sub->items[0]);
+        sub->n = tmp.n;
+    } else {
+        menu_destroy(sub);
+        return;
     }
+
     parent->items[idx].sub = sub;
     parent->sub = sub;
     menu_show(sub);
@@ -2815,6 +3368,9 @@ static void menu_open(Out *o, int x, int y, int on_icon)
     if (on_icon && !multi) {
         MenuItem *it = mitem(m, MI_ACTION, ACT_OPEN, "Open", "Enter", NULL, 1);
         (void)it;
+        DIcon *ic = first_selected_icon(o);
+        if (ic && !ic->is_dir)
+            mitem(m, MI_SUB, SUB_OPENWITH, "Open with", "", NULL, 1);
         msep(m);
     }
     mitem(m, MI_ACTION, ACT_CUT, "Cut", "Ctrl+X", NULL, 1);
@@ -2836,7 +3392,7 @@ static void menu_open(Out *o, int x, int y, int on_icon)
     if (!on_icon) {
         MenuItem *snap = mitem(m, MI_CHECK, ACT_SNAP, "Snap to Grid", "", NULL, 1);
         snap->checked = a->snap;
-        MenuItem *size = mitem(m, MI_SUB, ACT_SIZE, "Icon Size", "", NULL, 1);
+        MenuItem *size = mitem(m, MI_SUB, SUB_SIZE, "Icon Size", "", NULL, 1);
         (void)size;
         MenuItem *show = mitem(m, MI_CHECK, ACT_TOGGLE_ICONS,
                                "Show Desktop Icons", "", NULL, 1);
@@ -2983,6 +3539,26 @@ static void win_close(Win *w)
 
 /* ---- dialog content and input --------------------------------------------- */
 
+static int dialog_height(DialogKind kind)
+{
+    if (kind == DLG_CHOOSE_APP) return 420;
+    if (kind == DLG_INFO) return 290;
+    return 176;
+}
+
+static void dialog_ellipsize(cairo_t *cr, char *buf, size_t cap, double max_w)
+{
+    char base[256];
+    snprintf(base, sizeof base, "%s", buf);
+    size_t len = strlen(base);
+    while (len > 0) {
+        snprintf(buf, cap, "%.*s...", (int)len, base);
+        if (jti_text_width(cr, buf, 12, 500, 0.0) <= max_w) return;
+        len--;
+    }
+    buf[0] = 0;
+}
+
 static void paint_dialog(cairo_t *cr, int w, int h, void *data)
 {
     (void)w; (void)h;
@@ -3022,6 +3598,59 @@ static void paint_dialog(cairo_t *cr, int w, int h, void *data)
     } else if (d->kind == DLG_CONFIRM) {
         jti_text_draw(cr, d->prompt, 12, 400, a->pal.dim, 0.95,
                       20, 72, JTI_ALIGN_LEFT, 0.0);
+    } else if (d->kind == DLG_CHOOSE_APP) {
+        jti_text_draw(cr, "File type:", 11, 400, a->pal.dim, 0.9,
+                      20, 68, JTI_ALIGN_LEFT, 0.0);
+        jti_text_draw(cr, d->text, 12, 500, a->pal.fg, 0.96,
+                      96, 68, JTI_ALIGN_LEFT, 0.0);
+
+        double lx = 20.0, ly = 84.0, lw = dw - 40.0;
+        double lh = APP_CHOICE_ROWS * 26.0 + 14.0;
+        jti_rounded_rect(cr, lx, ly, lw, lh, 7);
+        cairo_set_source_rgba(cr, 0.03, 0.03, 0.035, 1);
+        cairo_fill(cr);
+        jti_rgba(cr, a->pal.accent, 0.55);
+        cairo_set_line_width(cr, 1);
+        jti_rounded_rect(cr, lx + 0.5, ly + 0.5, lw - 1, lh - 1, 6.5);
+        cairo_stroke(cr);
+        if (d->nchoices == 0)
+            jti_text_draw(cr, "No compatible applications found", 12, 400,
+                          a->pal.dim, 0.9, lx + 12, ly + 22,
+                          JTI_ALIGN_LEFT, 0.0);
+        for (int r = 0; r < APP_CHOICE_ROWS; r++) {
+            int i = d->first + r;
+            if (i >= d->nchoices) break;
+            int app = d->choices[i];
+            if (app < 0 || app >= a->n_apps) continue;
+            double ry = ly + 7.0 + r * 26.0;
+            if (i == d->selected) {
+                jti_rgba(cr, a->pal.accent, 0.24);
+                jti_rounded_rect(cr, lx + 5, ry, lw - 10, 24, 5);
+                cairo_fill(cr);
+            }
+            char label[256];
+            snprintf(label, sizeof label, "%s", a->apps[app].name);
+            dialog_ellipsize(cr, label, sizeof label, lw - 30.0);
+            jti_text_draw(cr, label, 12, i == d->selected ? 600 : 400,
+                          i == d->selected ? a->pal.fg : a->pal.dim, 0.94,
+                          lx + 12, ry + 6, JTI_ALIGN_LEFT, 0.0);
+        }
+        if (d->nchoices > APP_CHOICE_ROWS) {
+            double tx = lx + lw - 8.0, y0 = ly + 8.0, y1 = ly + lh - 8.0;
+            jti_rgba(cr, a->pal.fg, 0.10);
+            cairo_set_line_width(cr, 3);
+            cairo_move_to(cr, tx, y0);
+            cairo_line_to(cr, tx, y1);
+            cairo_stroke(cr);
+            double th = (y1 - y0) * APP_CHOICE_ROWS / d->nchoices;
+            if (th < 20.0) th = 20.0;
+            double ty = y0 + ((y1 - y0) - th) * d->first /
+                        (d->nchoices - APP_CHOICE_ROWS);
+            jti_rgba(cr, a->pal.accent, 0.75);
+            cairo_move_to(cr, tx, ty);
+            cairo_line_to(cr, tx, ty + th);
+            cairo_stroke(cr);
+        }
     } else {
         jti_text_draw(cr, d->prompt, 11, 400, a->pal.dim, 0.95,
                       20, 60, JTI_ALIGN_LEFT, 0.0);
@@ -3063,6 +3692,53 @@ static void paint_dialog(cairo_t *cr, int w, int h, void *data)
                   dw - 22 - bw / 2.0, by + 8, JTI_ALIGN_CENTER, 0.0);
 }
 
+static void dialog_choice_move(int delta)
+{
+    App *a = g_app;
+    Dialog *d = a->dialog;
+    if (!d || d->kind != DLG_CHOOSE_APP || d->nchoices <= 0) return;
+    int sel = d->selected + delta;
+    if (sel < 0) sel = 0;
+    if (sel >= d->nchoices) sel = d->nchoices - 1;
+    d->selected = sel;
+    if (sel < d->first) d->first = sel;
+    if (sel >= d->first + APP_CHOICE_ROWS)
+        d->first = sel - APP_CHOICE_ROWS + 1;
+    int max_first = d->nchoices > APP_CHOICE_ROWS ?
+                    d->nchoices - APP_CHOICE_ROWS : 0;
+    if (d->first > max_first) d->first = max_first;
+    if (d->first < 0) d->first = 0;
+    a->dlg_win.dirty = 1;
+}
+
+static void dialog_commit(void)
+{
+    App *a = g_app;
+    Dialog *d = a->dialog;
+    if (!d) return;
+    if (d->kind == DLG_CHOOSE_APP) {
+        if (d->selected >= 0 && d->selected < d->nchoices) {
+            int index = d->choices[d->selected];
+            if (index >= 0 && index < a->n_apps) {
+                default_app_set(a, d->text, a->apps[index].id);
+                status_set(a, "Default app for %s: %s", d->text,
+                           a->apps[index].name);
+                if (d->launch_after && d->path[0])
+                    launch_app(a, index, d->path);
+            }
+        }
+        dialog_close();
+        return;
+    }
+    char text[512];
+    snprintf(text, sizeof text, "%s", d->text);
+    int id = d->ok_id;
+    void (*cb)(Out *, const char *, int) = d->on_ok;
+    Out *out = d->out;
+    dialog_close();
+    if (cb) cb(out, text, id);
+}
+
 static void dialog_click(double x, double y)
 {
     App *a = g_app;
@@ -3070,19 +3746,34 @@ static void dialog_click(double x, double y)
     if (!d) return;
     double dw = (double)a->dlg_win.w, dh = (double)a->dlg_win.h;
     double bw = 84, by = dh - 48;
-    if (y < by || y > by + 32) return;
-    double ok_x = dw - 22 - bw;
-    double cancel_x = dw - 22 - bw * 2 - 8;
-    if (x >= ok_x && x <= ok_x + bw) {
-        char text[512];
-        snprintf(text, sizeof text, "%s", d->text);
-        int id = d->ok_id;
-        void (*cb)(Out *, const char *, int) = d->on_ok;
-        Out *out = d->out;
-        dialog_close();
-        if (cb) cb(out, text, id);
-    } else if (x >= cancel_x && x <= cancel_x + bw) {
-        dialog_close();
+    if (y >= by && y <= by + 32) {
+        double ok_x = dw - 22 - bw;
+        double cancel_x = dw - 22 - bw * 2 - 8;
+        if (x >= ok_x && x <= ok_x + bw)
+            dialog_commit();
+        else if (x >= cancel_x && x <= cancel_x + bw)
+            dialog_close();
+        return;
+    }
+    if (d->kind == DLG_CHOOSE_APP) {
+        double lx = 20.0, ly = 84.0, lw = dw - 40.0;
+        double lh = APP_CHOICE_ROWS * 26.0 + 14.0;
+        if (x >= lx && x <= lx + lw && y >= ly && y <= ly + lh) {
+            int row = (int)((y - ly - 7.0) / 26.0);
+            if (row >= 0 && row < APP_CHOICE_ROWS) {
+                int idx = d->first + row;
+                if (idx >= 0 && idx < d->nchoices) {
+                    d->selected = idx;
+                    a->dlg_win.dirty = 1;
+                }
+            }
+        }
+        return;
+    }
+    if (d->kind != DLG_TEXT) return;
+    if (x >= 20 && x <= dw - 20 && y >= 74 && y <= 108) {
+        d->cursor = (int)strlen(d->text);
+        a->dlg_win.dirty = 1;
     }
 }
 
@@ -3092,14 +3783,17 @@ static void dialog_key(xkb_keysym_t sym)
     Dialog *d = a->dialog;
     if (!d) return;
     if (sym == XKB_KEY_Escape) { dialog_close(); return; }
+    if (d->kind == DLG_CHOOSE_APP) {
+        if (sym == XKB_KEY_Up) dialog_choice_move(-1);
+        else if (sym == XKB_KEY_Down) dialog_choice_move(1);
+        else if (sym == XKB_KEY_Home) dialog_choice_move(-d->nchoices);
+        else if (sym == XKB_KEY_End) dialog_choice_move(d->nchoices);
+        else if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter)
+            dialog_commit();
+        return;
+    }
     if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) {
-        char text[512];
-        snprintf(text, sizeof text, "%s", d->text);
-        int id = d->ok_id;
-        void (*cb)(Out *, const char *, int) = d->on_ok;
-        Out *out = d->out;
-        dialog_close();
-        if (cb) cb(out, text, id);
+        dialog_commit();
         return;
     }
     if (d->kind != DLG_TEXT) return;
@@ -3160,7 +3854,7 @@ static void dialog_open(Out *o, DialogKind kind, const char *title,
     d->on_ok = on_ok;
     a->dialog = d;
     win_open(a, &a->dlg_win, d->title, "jtwpi-dialog", 460,
-             kind == DLG_INFO ? 290 : 176, o->scale, dialog_win_close_cb);
+             dialog_height(kind), o->scale, dialog_win_close_cb);
 }
 
 static void dialog_text(Out *o, const char *title, const char *prompt,
@@ -3747,15 +4441,41 @@ static void launch_exec(DIcon *ic)
     }
 }
 
+static void open_icon(Out *o, DIcon *ic)
+{
+    if (!ic) return;
+    /* Desktop launchers keep their own Exec line. */
+    if (ic->is_desktop && ic->exec && *ic->exec) {
+        launch_exec(ic);
+        return;
+    }
+    if (ic->is_dir) {
+        const char *av[] = { "xdg-open", ic->path, NULL };
+        spawn_detached(av);
+        return;
+    }
+    open_default_or_choose(o, ic->path);
+}
+
 static void open_selected(Out *o)
 {
     for (int i = 0; i < o->n; i++)
-        if (o->icons[i].selected) { launch_exec(&o->icons[i]); break; }
+        if (o->icons[i].selected) { open_icon(o, &o->icons[i]); break; }
 }
 
 static void action_run(Out *o, int id, int arg)
 {
     App *a = o->app;
+    if (id >= A_APP_BASE && id < A_APP_MAX) {
+        DIcon *ic = first_selected_icon(o);
+        if (ic) launch_app(a, id - A_APP_BASE, ic->path);
+        return;
+    }
+    if (id == ACT_CHOOSE_DEFAULT) {
+        DIcon *ic = first_selected_icon(o);
+        if (ic) choose_default_dialog(o, ic->path, 1);
+        return;
+    }
     if (id == ACT_SIZE) {
         int size = arg;
         if (size < MIN_ICON_SIZE) size = MIN_ICON_SIZE;
@@ -4005,11 +4725,8 @@ static void pointer_enter(void *data, struct wl_pointer *p, uint32_t serial,
     for (int i = 0; i < a->n_outs; i++) {
         Out *o = &a->outs[i];
         if (o->surf.wl == surface) a->ptr_out = o;
-        if (o->menu && o->menu->surf.wl == surface) a->ptr_menu = o->menu;
-        if (o->menu && o->menu->sub) {
-            Menu *s = o->menu->sub;
-            if (s->surf.wl == surface) a->ptr_menu = s;
-        }
+        Menu *found = menu_find_surface_r(o->menu, surface);
+        if (found) a->ptr_menu = found;
     }
     if (a->ptr_menu)
         menu_pointer_update(a->ptr_menu, a->ptr_x, a->ptr_y);
@@ -4208,7 +4925,7 @@ static void pointer_button(void *data, struct wl_pointer *p, uint32_t serial,
         }
         MenuItem *it = &m->items[idx];
         if (it->kind == MI_SUB) {
-            menu_open_size_sub(oo, m, idx,
+            menu_open_sub(oo, m, idx,
                 m->w - MENU_INSET, menu_item_offset_y(m, idx));
             return;
         }
@@ -4240,7 +4957,7 @@ static void pointer_button(void *data, struct wl_pointer *p, uint32_t serial,
         o->last_click_idx = -1;
         o->dragging = 0; o->drag_moved = 0;
         o->drag_dx = o->drag_dy = 0;
-        launch_exec(&o->icons[h]);
+        open_icon(o, &o->icons[h]);
         return;
     }
     if (button == BTN_LEFT && h >= 0) {
@@ -4291,7 +5008,22 @@ static void pointer_button(void *data, struct wl_pointer *p, uint32_t serial,
 
 static void pointer_axis(void *data, struct wl_pointer *p, uint32_t t,
                          uint32_t axis, wl_fixed_t v)
-{ (void)data; (void)p; (void)t; (void)axis; (void)v; }
+{
+    (void)p; (void)t; (void)axis;
+    App *a = data;
+    double amount = wl_fixed_to_double(v);
+    int steps = (int)(amount / 16.0);
+    if (steps == 0) steps = amount > 0 ? 1 : -1;
+    /* An open popup owns the wheel. The dialog has its own app list. */
+    if (a->ptr_menu) {
+        menu_scroll_by(a->ptr_menu, steps * 26);
+        return;
+    }
+    if (a->dialog && a->dialog->kind == DLG_CHOOSE_APP &&
+        a->ptr_surface == a->dlg_win.surf.wl) {
+        dialog_choice_move(steps);
+    }
+}
 
 static const struct wl_pointer_listener pointer_listener = {
     .enter = pointer_enter, .leave = pointer_leave, .motion = pointer_motion,
@@ -4371,13 +5103,14 @@ static void menu_key(Out *o, Menu *m, xkb_keysym_t sym)
         }
         if (m->sub) menu_close(m->sub);
         m->hover = i;
+        menu_scroll_into_view(m, i);
         m->dirty = 1;
         return;
     }
     if (sym == XKB_KEY_Right && m->hover >= 0 &&
         m->items[m->hover].kind == MI_SUB) {
-        menu_open_size_sub(o, m, m->hover, m->w - MENU_INSET,
-                           menu_item_offset_y(m, m->hover));
+        menu_open_sub(o, m, m->hover, m->w - MENU_INSET,
+                      menu_item_offset_y(m, m->hover));
         return;
     }
     if (sym == XKB_KEY_Left && m->parent) { menu_close(m); return; }
@@ -4386,8 +5119,8 @@ static void menu_key(Out *o, Menu *m, xkb_keysym_t sym)
         MenuItem *it = &m->items[m->hover];
         if (!it->enabled) return;
         if (it->kind == MI_SUB) {
-            menu_open_size_sub(o, m, m->hover, m->w - MENU_INSET,
-                               menu_item_offset_y(m, m->hover));
+            menu_open_sub(o, m, m->hover, m->w - MENU_INSET,
+                          menu_item_offset_y(m, m->hover));
             return;
         }
         int id = it->id;

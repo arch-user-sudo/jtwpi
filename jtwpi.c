@@ -4299,8 +4299,11 @@ static void paint_dialog(cairo_t *cr, int w, int h, void *data)
         cairo_set_source_rgba(cr, JTI_R(a->pal.accent), JTI_G(a->pal.accent),
                               JTI_B(a->pal.accent), 1);
     cairo_fill(cr);
+    /* Rename keeps its OK label white on the accent fill; other text and
+     * app-choice dialogs stay on the contrast-picked dark/light accent ink. */
     jti_text_draw(cr, ok, 12, 600,
-                  d->kind == DLG_CONFIRM ? a->pal.fg : a->pal.on_accent, 1.0,
+                  d->kind == DLG_CONFIRM || d->ok_id == ACT_RENAME ?
+                      a->pal.fg : a->pal.on_accent, 1.0,
                   dw - 22 - bw / 2.0, by + 8, JTI_ALIGN_CENTER, 0.0);
 }
 

@@ -212,6 +212,35 @@ static double jti_text_draw(cairo_t *cr, const char *text, double size,
     return w;
 }
 
+/* Draw text with a dark outline so short file-type labels stay legible
+ * on the light card fill. */
+static double jti_text_draw_outlined(cairo_t *cr, const char *text, double size,
+                                     int weight, unsigned hex, double alpha,
+                                     double x, double y, int align,
+                                     double spacing, double outline)
+{
+    if (!text || !*text) return 0.0;
+    PangoLayout *l = jti_layout(cr, text, size, weight, spacing);
+    PangoRectangle logical;
+    pango_layout_get_pixel_extents(l, NULL, &logical);
+    double w = logical.width;
+    if (align == JTI_ALIGN_CENTER) x -= w / 2.0;
+    else if (align == JTI_ALIGN_RIGHT) x -= w;
+    cairo_save(cr);
+    cairo_move_to(cr, x, y);
+    pango_cairo_layout_path(cr, l);
+    cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 0.95);
+    cairo_set_line_width(cr, outline);
+    cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+    cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+    cairo_stroke_preserve(cr);
+    jti_rgba(cr, hex, alpha);
+    cairo_fill(cr);
+    cairo_restore(cr);
+    g_object_unref(l);
+    return w;
+}
+
 /* ---------------------------------------------------------------- */
 /*  Icon kinds                                                       */
 /* ---------------------------------------------------------------- */
@@ -272,6 +301,11 @@ static int jti_icon_kind(const char *n)
 #define JTI_BODY_TOP    12.0
 #define JTI_BODY_BOTTOM 42.0
 #define JTI_BODY_H      (JTI_BODY_BOTTOM - JTI_BODY_TOP)
+#define JTI_FILE_LEFT   5.0
+#define JTI_FILE_RIGHT  43.0
+#define JTI_FILE_TOP    17.0
+#define JTI_FILE_BOTTOM 42.0
+#define JTI_FILE_H      (JTI_FILE_BOTTOM - JTI_FILE_TOP)
 
 static void jti_accent_fill(cairo_t *cr, double x, double y,
                             double w, double h, const JtiPalette *p)
@@ -292,11 +326,11 @@ static void jti_accent_fill(cairo_t *cr, double x, double y,
 static void jti_file_path(cairo_t *cr)
 {
     cairo_new_path(cr);
-    cairo_move_to(cr, 13.0, JTI_BODY_TOP);
-    cairo_line_to(cr, 31.0, JTI_BODY_TOP);
-    cairo_line_to(cr, 39.0, 20.0);
-    cairo_line_to(cr, 39.0, JTI_BODY_BOTTOM);
-    cairo_line_to(cr, 13.0, JTI_BODY_BOTTOM);
+    cairo_move_to(cr, JTI_FILE_LEFT, JTI_FILE_TOP);
+    cairo_line_to(cr, JTI_FILE_RIGHT - 8.0, JTI_FILE_TOP);
+    cairo_line_to(cr, JTI_FILE_RIGHT, JTI_FILE_TOP + 8.0);
+    cairo_line_to(cr, JTI_FILE_RIGHT, JTI_FILE_BOTTOM);
+    cairo_line_to(cr, JTI_FILE_LEFT, JTI_FILE_BOTTOM);
     cairo_close_path(cr);
 }
 
@@ -310,20 +344,21 @@ static void jti_file_body(cairo_t *cr, const char *label, const JtiPalette *p)
     cairo_stroke(cr);
 
     cairo_new_path(cr);
-    cairo_move_to(cr, 31.0, JTI_BODY_TOP);
-    cairo_line_to(cr, 31.0, 20.0);
-    cairo_line_to(cr, 39.0, 20.0);
+    cairo_move_to(cr, JTI_FILE_RIGHT - 8.0, JTI_FILE_TOP);
+    cairo_line_to(cr, JTI_FILE_RIGHT - 8.0, JTI_FILE_TOP + 8.0);
+    cairo_line_to(cr, JTI_FILE_RIGHT, JTI_FILE_TOP + 8.0);
     cairo_close_path(cr);
     jti_rgba(cr, p->accent_lo, 0.95);
     cairo_fill(cr);
 
-    jti_rounded_rect(cr, 16.5, JTI_BODY_TOP, 3.0, JTI_BODY_H, 1.5);
+    jti_rounded_rect(cr, JTI_FILE_LEFT + 3.5, JTI_FILE_TOP, 3.0, JTI_FILE_H, 1.5);
     jti_rgba(cr, p->accent, 0.90);
     cairo_fill(cr);
 
     if (label && *label)
-        jti_text_draw(cr, label, 9, 700, p->accent, 0.95,
-                      27.0, JTI_BODY_BOTTOM - 9.0, JTI_ALIGN_CENTER, 0.6);
+        jti_text_draw_outlined(cr, label, 9, 700, p->accent, 0.95,
+                               25.0, JTI_FILE_BOTTOM - 9.0,
+                               JTI_ALIGN_CENTER, 0.6, 2.8);
 }
 
 static void jti_file_label(const char *name, char *out, size_t cap)
@@ -705,7 +740,7 @@ static void jti_big_file(cairo_t *cr, const char *label, const JtiPalette *p)
 {
     jti_file_path(cr);
     cairo_pattern_t *g = cairo_pattern_create_linear(
-        13.0, JTI_BODY_TOP, 13.0, JTI_BODY_BOTTOM);
+        JTI_FILE_LEFT, JTI_FILE_TOP, JTI_FILE_LEFT, JTI_FILE_BOTTOM);
     cairo_pattern_add_color_stop_rgba(g, 0.0, JTI_R(p->card_top),
                                       JTI_G(p->card_top), JTI_B(p->card_top), 1);
     cairo_pattern_add_color_stop_rgba(g, 1.0, JTI_R(p->card),
@@ -718,20 +753,21 @@ static void jti_big_file(cairo_t *cr, const char *label, const JtiPalette *p)
     cairo_stroke(cr);
 
     cairo_new_path(cr);
-    cairo_move_to(cr, 31.0, JTI_BODY_TOP);
-    cairo_line_to(cr, 31.0, 20.0);
-    cairo_line_to(cr, 39.0, 20.0);
+    cairo_move_to(cr, JTI_FILE_RIGHT - 8.0, JTI_FILE_TOP);
+    cairo_line_to(cr, JTI_FILE_RIGHT - 8.0, JTI_FILE_TOP + 8.0);
+    cairo_line_to(cr, JTI_FILE_RIGHT, JTI_FILE_TOP + 8.0);
     cairo_close_path(cr);
     jti_rgba(cr, p->accent, 0.92);
     cairo_fill(cr);
 
-    jti_rounded_rect(cr, 16.5, JTI_BODY_TOP, 3.0, JTI_BODY_H, 1.5);
+    jti_rounded_rect(cr, JTI_FILE_LEFT + 3.5, JTI_FILE_TOP, 3.0, JTI_FILE_H, 1.5);
     jti_rgba(cr, p->accent_hi, 0.92);
     cairo_fill(cr);
 
     if (label && *label)
-        jti_text_draw(cr, label, 10, 700, p->accent_hi, 1.0,
-                      27.0, JTI_BODY_BOTTOM - 8.0, JTI_ALIGN_CENTER, 0.8);
+        jti_text_draw_outlined(cr, label, 10, 700, p->accent_hi, 1.0,
+                               25.0, JTI_FILE_BOTTOM - 8.0,
+                               JTI_ALIGN_CENTER, 0.8, 3.2);
 }
 
 static void jti_big_file_label(const char *name, char *out, size_t cap)
@@ -809,30 +845,30 @@ static void jti_icon_render(cairo_t *cr, const char *name, int px,
             break;
         case JTI_IMAGE:
             jti_file_body(cr, NULL, p);
-            jti_rounded_rect(cr, 18.0, 23.0, 17.0, 12.0, 2.0);
+            jti_rounded_rect(cr, 16.0, 23.0, 17.0, 12.0, 2.0);
             jti_rgba(cr, p->accent, 0.30);
             cairo_fill(cr);
             cairo_new_path(cr);
-            cairo_move_to(cr, 19.0, 33.0);
-            cairo_line_to(cr, 25.0, 27.0);
-            cairo_line_to(cr, 30.0, 31.0);
-            cairo_line_to(cr, 34.0, 28.0);
-            cairo_line_to(cr, 35.0, 34.0);
+            cairo_move_to(cr, 17.0, 33.0);
+            cairo_line_to(cr, 23.0, 27.0);
+            cairo_line_to(cr, 28.0, 31.0);
+            cairo_line_to(cr, 32.0, 28.0);
+            cairo_line_to(cr, 33.0, 34.0);
             cairo_close_path(cr);
             jti_rgba(cr, p->accent, 0.95);
             cairo_fill(cr);
-            cairo_arc(cr, 31.0, 25.0, 1.8, 0.0, 2.0 * PI);
+            cairo_arc(cr, 29.0, 25.0, 1.8, 0.0, 2.0 * PI);
             jti_rgba(cr, p->fg, 0.85);
             cairo_fill(cr);
             break;
         case JTI_VIDEO:
             jti_file_body(cr, NULL, p);
-            jti_rounded_rect(cr, 17.0, 23.0, 19.0, 12.0, 3.0);
-            jti_accent_fill(cr, 17.0, 23.0, 19.0, 12.0, p);
+            jti_rounded_rect(cr, 15.0, 23.0, 19.0, 12.0, 3.0);
+            jti_accent_fill(cr, 15.0, 23.0, 19.0, 12.0, p);
             cairo_new_path(cr);
-            cairo_move_to(cr, 24.0, 26.0);
-            cairo_line_to(cr, 31.0, 29.0);
-            cairo_line_to(cr, 24.0, 32.0);
+            cairo_move_to(cr, 22.0, 26.0);
+            cairo_line_to(cr, 29.0, 29.0);
+            cairo_line_to(cr, 22.0, 32.0);
             cairo_close_path(cr);
             jti_rgba(cr, p->on_accent, 0.92);
             cairo_fill(cr);
@@ -840,7 +876,7 @@ static void jti_icon_render(cairo_t *cr, const char *name, int px,
         case JTI_AUDIO:
             jti_file_body(cr, NULL, p);
             jti_text_draw(cr, "♪", 18, 700, p->accent, 0.95,
-                          26.0, 21.0, JTI_ALIGN_CENTER, 0.0);
+                          24.0, 21.0, JTI_ALIGN_CENTER, 0.0);
             break;
         case JTI_DRIVE: jti_drive(cr, p); break;
         case JTI_DISC:  jti_disc(cr, p); break;

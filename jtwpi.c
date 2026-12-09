@@ -62,7 +62,7 @@
 #include <unistd.h>
 
 #define APP_NAME    "jtwpi"
-#define APP_VERSION "2.0.0"
+#define APP_VERSION "0.1"
 
 #define DEFAULT_ICON_SIZE 48
 #define MIN_ICON_SIZE     24

@@ -141,9 +141,12 @@ static void jti_rounded_rect(cairo_t *cr, double x, double y,
 
 /* Small Pango font cache shared by all icon glyphs. */
 #define JTI_FONT_CACHE 16
+#define JTI_FONT_FAMILY_DEFAULT "Sans"
 typedef struct { double size; int weight; PangoFontDescription *fd; } JtiFontEnt;
 static JtiFontEnt jti_fonts[JTI_FONT_CACHE];
 static int jti_font_count;
+/* Shared interface font, read from /etc/jt/fonts.conf by jtwpi.c. */
+static char jti_font_family[128] = JTI_FONT_FAMILY_DEFAULT;
 
 static PangoFontDescription *jti_font(double size, int weight)
 {
@@ -151,7 +154,7 @@ static PangoFontDescription *jti_font(double size, int weight)
         if (jti_fonts[i].size == size && jti_fonts[i].weight == weight)
             return jti_fonts[i].fd;
     PangoFontDescription *fd = pango_font_description_new();
-    pango_font_description_set_family(fd, "Sans");
+    pango_font_description_set_family(fd, jti_font_family);
     pango_font_description_set_style(fd, PANGO_STYLE_NORMAL);
     pango_font_description_set_variant(fd, PANGO_VARIANT_NORMAL);
     pango_font_description_set_stretch(fd, PANGO_STRETCH_NORMAL);
@@ -164,6 +167,13 @@ static PangoFontDescription *jti_font(double size, int weight)
         jti_font_count++;
     }
     return fd;
+}
+
+static void jti_font_cache_clear(void)
+{
+    for (int i = 0; i < jti_font_count; i++)
+        pango_font_description_free(jti_fonts[i].fd);
+    jti_font_count = 0;
 }
 
 static PangoLayout *jti_layout(cairo_t *cr, const char *text,

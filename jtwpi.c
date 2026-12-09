@@ -16,9 +16,10 @@
  *        ./jtwpi --hidden
  *
  * $XDG_RUNTIME_DIR/jtwpi-ctl.sock accepts "accent #RRGGBB", "#RRGGBB",
- * "rainbow [on|off|toggle]" and "quit" (see jtwpictl).  The accent is also
- * read from /etc/jt/accent.conf
- * at startup so the first frame already matches the rest of the desktop.
+ * "rainbow [on|off|toggle]", "fonts" and "quit" (see jtwpictl).  The accent is
+ * also read from /etc/jt/accent.conf and the interface font from
+ * /etc/jt/fonts.conf at startup, so the first frame already matches the rest
+ * of the desktop.
  */
 #define _GNU_SOURCE
 #include <wayland-client.h>
@@ -1287,6 +1288,77 @@ static void appearance_config_load(App *a)
             appearance_menu_stop_lap(a->outs[i].menu);
         all_mark(a);
     }
+}
+
+/* ---- shared interface font ---------------------------------------------- */
+
+#define FONTS_SYSTEM_CONF "/etc/jt/fonts.conf"
+
+/* Read the world-writable font file written by jtsettings. Accepts "font=",
+ * "font_family=" or a bare family name. Returns 1 when a family was found. */
+static int fonts_config_load(void)
+{
+    FILE *f = fopen(FONTS_SYSTEM_CONF, "r");
+    if (!f) return 0;
+
+    char line[256];
+    int found = 0;
+    while (fgets(line, sizeof line, f)) {
+        char *s = line;
+        while (*s == ' ' || *s == '\t') s++;
+        char *end = s + strlen(s);
+        while (end > s && (end[-1] == '\n' || end[-1] == '\r' ||
+                           end[-1] == ' ' || end[-1] == '\t'))
+            *--end = '\0';
+        if (!*s || *s == '#') continue;
+
+        char *eq = strchr(s, '=');
+        char *key = "";
+        char *value = s;
+        if (eq) {
+            *eq = '\0';
+            key = s;
+            value = eq + 1;
+            char *key_end = key + strlen(key);
+            while (key_end > key && (key_end[-1] == ' ' ||
+                                     key_end[-1] == '\t'))
+                *--key_end = '\0';
+            while (*value == ' ' || *value == '\t') value++;
+        }
+        if (!*value) continue;
+        if (!*key || !strcasecmp(key, "font") ||
+            !strcasecmp(key, "font_family")) {
+            snprintf(jti_font_family, sizeof jti_font_family, "%s", value);
+            found = 1;
+            break;
+        }
+    }
+    fclose(f);
+    return found;
+}
+
+/* Re-read the shared font and repaint. Cached Pango descriptions and the icon
+ * surfaces (which stamp file-type letters) both embed the family. */
+static void fonts_reload(App *a)
+{
+    char old[sizeof jti_font_family];
+    snprintf(old, sizeof old, "%s", jti_font_family);
+    fonts_config_load();
+    if (!strcmp(old, jti_font_family)) return;
+
+    jti_font_cache_clear();
+    for (int i = 0; i < a->n_outs; i++) {
+        Out *o = &a->outs[i];
+        for (int k = 0; k < o->n; k++) {
+            if (o->icons[k].sf) cairo_surface_destroy(o->icons[k].sf);
+            o->icons[k].sf = NULL;
+        }
+        for (Menu *m = o->menu; m; m = m->sub)
+            m->dirty = 1;
+        out_mark(o);
+    }
+    if (a->dialog) a->dlg_win.dirty = 1;
+    if (a->xfer.active) a->xfer.win.dirty = 1;
 }
 
 /* ---- accent -------------------------------------------------------------- */
@@ -7219,6 +7291,7 @@ static void ctl_handle(App *a, const char *line, int *quit)
     if (!*buf) return;
     if (!strcmp(buf, "quit")) { *quit = 1; return; }
     if (!strcmp(buf, "reload")) { appearance_config_load(a); return; }
+    if (!strcmp(buf, "fonts")) { fonts_reload(a); return; }
     if (!strncmp(buf, "rainbow", 7) &&
         (buf[7] == '\0' || buf[7] == ' ' || buf[7] == '\t')) {
         const char *arg = buf + 7;
@@ -7387,6 +7460,7 @@ int main(int argc, char **argv)
     a->accent_base_rgb = DEFAULT_ACCENT;
     jti_palette_set(&a->pal, a->accent);
 
+    (void)fonts_config_load();
     appearance_config_load(a);
     /* Accent: config file first, CLI overrides. */
     accent_load_default(a);

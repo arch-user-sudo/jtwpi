@@ -4,6 +4,7 @@
  *   jtwpictl accent '#RRGGBB'   change the accent live
  *   jtwpictl '#RRGGBB'          shorthand for the same
  *   jtwpictl rainbow [on|off|toggle]   cycle accents (toggle if omitted)
+ *   jtwpictl fonts              re-read /etc/jt/fonts.conf
  *   jtwpictl quit               exit jtwpi
  */
 #include <stdio.h>
@@ -60,10 +61,11 @@ static void
 usage(const char *prog)
 {
     fprintf(stderr,
-            "usage: %s accent '#RRGGBB'|rainbow [on|off|toggle]|quit\n"
+            "usage: %s accent '#RRGGBB'|rainbow [on|off|toggle]|fonts|quit\n"
             "       %s '#RRGGBB'\n"
             "  accent COLOR   change the selection accent while jtwpi is running\n"
             "  rainbow        cycle accents (toggle; on|off|toggle to be explicit)\n"
+            "  fonts          re-read /etc/jt/fonts.conf\n"
             "  quit           exit jtwpi\n",
             prog, prog);
 }
@@ -101,6 +103,12 @@ main(int argc, char *argv[])
             usage(argv[0]);
             return 1;
         }
+    } else if (!strcmp(argv[1], "fonts")) {
+        if (argc != 2) {
+            usage(argv[0]);
+            return 1;
+        }
+        snprintf(msg, sizeof(msg), "fonts\n");
     } else if (!strcmp(argv[1], "quit")) {
         if (argc != 2) {
             usage(argv[0]);

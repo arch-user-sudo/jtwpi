@@ -3399,20 +3399,25 @@ static void menu_measure(App *a, Menu *m)
 {
     cairo_surface_t *ms = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 8, 8);
     cairo_t *mc = cairo_create(ms);
+    const double lpad = 14.0; /* left content padding */
+    const double rpad = 14.0; /* right content padding */
     double w = 160.0;
     for (int i = 0; i < m->n; i++) {
         MenuItem *it = &m->items[i];
         if (it->kind == MI_SEP) continue;
-        double x = 14.0 + jti_text_width(mc, it->label, 13, 400, 0.0);
+        double left = (it->kind == MI_CHECK) ? 29.0 : lpad;
+        double x = left + jti_text_width(mc, it->label, 13, 400, 0.0);
         if (it->icon[0]) x += 22.0;
-        if (it->kind == MI_SUB) x += 22.0;
+        if (it->kind == MI_SUB)
+            x += 28.0; /* gap + submenu arrow */
         else if (it->shortcut[0])
-            x += 14.0 + jti_text_width(mc, it->shortcut, 11, 400, 0.0);
+            x += 18.0 + jti_text_width(mc, it->shortcut, 11, 400, 0.0);
+        x += rpad;
         if (x > w) w = x;
     }
     cairo_destroy(mc);
     cairo_surface_destroy(ms);
-    m->w = (int)ceil(w + 14.0);
+    m->w = (int)ceil(w);
     int content = 10;
     for (int i = 0; i < m->n; i++)
         content += m->items[i].kind == MI_SEP ? 9 : 26;
@@ -3425,7 +3430,7 @@ static void menu_measure(App *a, Menu *m)
     m->h = content > max_h ? max_h : content;
     m->max_scroll = content - m->h;
     if (m->max_scroll < 0) m->max_scroll = 0;
-    if (m->max_scroll > 0) m->w += 12;   /* room for the scrollbar */
+    if (m->max_scroll > 0) m->w += 14;   /* room for the scrollbar gutter */
     if (m->scroll > m->max_scroll) m->scroll = m->max_scroll;
 }
 
@@ -3544,7 +3549,9 @@ static void paint_menu(cairo_t *cr, int w, int h, void *data)
     jti_rounded_rect(cr, 1, 1, m->w - 2, m->h - 2, 7);
     cairo_clip(cr);
     int cy = 5 - m->scroll;
-    double right = m->w - (m->max_scroll > 0 ? 16.0 : 0.0);
+    /* Keep right-side padding consistent with menu_measure(). */
+    const double rpad = 14.0;
+    double right = m->w - (m->max_scroll > 0 ? 14.0 : 0.0); /* reserve gutter when scrollable */
     for (int i = 0; i < m->n; i++) {
         MenuItem *it = &m->items[i];
         int hh = it->kind == MI_SEP ? 9 : 26;
@@ -3552,8 +3559,8 @@ static void paint_menu(cairo_t *cr, int w, int h, void *data)
         if (it->kind == MI_SEP) {
             jti_rgba(cr, a->pal.fg, 0.09);
             cairo_set_line_width(cr, 1);
-            cairo_move_to(cr, 8, cy + 4);
-            cairo_line_to(cr, right - 8, cy + 4);
+            cairo_move_to(cr, 10, cy + 4);
+            cairo_line_to(cr, right - 10, cy + 4);
             cairo_stroke(cr);
         } else {
             int hot = i == m->hover && it->enabled;
@@ -3566,13 +3573,14 @@ static void paint_menu(cairo_t *cr, int w, int h, void *data)
                                        : a->pal.faint;
             if (it->kind == MI_CHECK && it->checked) {
                 jti_rgba(cr, a->pal.accent, 0.95);
-                cairo_move_to(cr, 11, cy + 12);
-                cairo_line_to(cr, 14.5, cy + 16);
-                cairo_line_to(cr, 21, cy + 7);
+                cairo_move_to(cr, 12, cy + 12);
+                cairo_line_to(cr, 15.5, cy + 16);
+                cairo_line_to(cr, 22, cy + 7);
                 cairo_set_line_width(cr, 2);
                 cairo_stroke(cr);
             }
-            double lx = it->kind == MI_CHECK ? 29 : 14;
+            const double lpad = 14.0;
+            double lx = (it->kind == MI_CHECK) ? 29.0 : lpad;
             if (it->icon[0]) {
                 jti_icon_draw(cr, it->icon, 16, lx, cy + 5, &a->pal, 0, NULL);
                 lx += 22;
@@ -3581,13 +3589,14 @@ static void paint_menu(cairo_t *cr, int w, int h, void *data)
                           lx, cy + 5, JTI_ALIGN_LEFT, 0.0);
             if (it->shortcut[0])
                 jti_text_draw(cr, it->shortcut, 11, 400, a->pal.faint, 0.9,
-                              right - (it->kind == MI_SUB ? 30 : 14), cy + 6,
+                              right - rpad, cy + 6,
                               JTI_ALIGN_RIGHT, 0.0);
             if (it->kind == MI_SUB) {
                 jti_rgba(cr, col, 0.9);
-                cairo_move_to(cr, right - 15, cy + 9);
-                cairo_line_to(cr, right - 10, cy + 13);
-                cairo_line_to(cr, right - 15, cy + 17);
+                double ax = right - rpad; /* arrow tip area aligned to right padding */
+                cairo_move_to(cr, ax - 5, cy + 9);
+                cairo_line_to(cr, ax, cy + 13);
+                cairo_line_to(cr, ax - 5, cy + 17);
                 cairo_close_path(cr);
                 cairo_fill(cr);
             }

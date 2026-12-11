@@ -4415,6 +4415,17 @@ static void dialog_choice_move(int delta)
     a->dlg_win.dirty = 1;
 }
 
+static void str_trim_inplace(char *s)
+{
+    if (!s) return;
+    char *p = s;
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+    if (p != s) memmove(s, p, strlen(p) + 1);
+    size_t n = strlen(s);
+    while (n > 0 && (s[n - 1] == ' ' || s[n - 1] == '\t' || s[n - 1] == '\n' || s[n - 1] == '\r'))
+        s[--n] = '\0';
+}
+
 static void dialog_commit(void)
 {
     App *a = g_app;
@@ -4439,6 +4450,8 @@ static void dialog_commit(void)
     }
     char text[512];
     snprintf(text, sizeof text, "%s", d->text);
+    if (d->kind == DLG_TEXT && d->ok_id == ACT_RENAME)
+        str_trim_inplace(text);
     int id = d->ok_id;
     void (*cb)(Out *, const char *, int) = d->on_ok;
     Out *out = d->out;

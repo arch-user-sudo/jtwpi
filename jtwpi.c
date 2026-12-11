@@ -378,6 +378,8 @@ struct App {
     struct wp_cursor_shape_manager_v1 *cursor_manager;
     struct wp_cursor_shape_device_v1 *cursor_device;
     uint32_t cursor_serial, cursor_shape, cursor_applied;
+    int caret_on;
+    double caret_next;
 
     /* Drag and drop (wl_data_device) */
     struct wl_data_device_manager *data_device_manager;
@@ -544,6 +546,14 @@ static void dnd_icon_destroy(App *a);
 static void dnd_begin(App *a, Out *o);
 static void dialog_close(void);
 static void dialog_key(xkb_keysym_t sym);
+
+static int caret_field_active(const App *a);
+static void caret_reset(App *a);
+static void caret_tick(App *a);
+static void caret_draw(cairo_t *cr, const char *text, int cursor,
+                       double font_size, int weight,
+                       double x, double top_y, double bottom_y,
+                       double max_w, unsigned color);
 static void dialog_commit(void);
 static void dialog_choice_move(int delta);
 static void dialog_open(Out *o, DialogKind kind, const char *title,
@@ -4356,12 +4366,10 @@ static void paint_dialog(cairo_t *cr, int w, int h, void *data)
         jti_rounded_rect(cr, 20.5, 74.5, dw - 41, 33, 5);
         cairo_stroke(cr);
         jti_text_draw(cr, d->text, 12, 400, a->pal.fg, 1.0,
-                      28, 82, JTI_ALIGN_LEFT, 0.0);
-        double tw = jti_text_width(cr, d->text, 12, 400, 0.0);
-        cairo_set_source_rgba(cr, JTI_R(a->pal.accent), JTI_G(a->pal.accent),
-                              JTI_B(a->pal.accent), 1);
-        cairo_rectangle(cr, 28 + tw, 82, 1.5, 18);
-        cairo_fill(cr);
+                      28, 84, JTI_ALIGN_LEFT, 0.0);
+        if (a->caret_on)
+            caret_draw(cr, d->text, d->cursor, 12, 400,
+                       28.0, 84.0, 100.0, (double)dw - 56.0, a->pal.accent);
     }
 
     const char *ok = d->kind == DLG_INFO ? "Close" :
@@ -4472,8 +4480,55 @@ static void dialog_click(double x, double y)
     if (d->kind != DLG_TEXT) return;
     if (x >= 20 && x <= dw - 20 && y >= 74 && y <= 108) {
         d->cursor = (int)strlen(d->text);
+        caret_reset(a);
         a->dlg_win.dirty = 1;
     }
+}
+
+static int caret_field_active(const App *a)
+{
+    return a && a->dialog && a->dialog->kind == DLG_TEXT;
+}
+
+static void caret_reset(App *a)
+{
+    if (!a) return;
+    a->caret_on = 1;
+    a->caret_next = now_sec() + 0.5;
+}
+
+static void caret_tick(App *a)
+{
+    if (!a || !caret_field_active(a)) return;
+    double now = now_sec();
+    if (now < a->caret_next) return;
+    int flips = 0;
+    while (now >= a->caret_next && flips < 8) {
+        a->caret_on = !a->caret_on;
+        a->caret_next += 0.5;
+        flips++;
+    }
+    if (flips == 8) a->caret_next = now + 0.5;
+    a->dlg_win.dirty = 1;
+}
+
+static void caret_draw(cairo_t *cr, const char *text, int cursor,
+                       double font_size, int weight,
+                       double x, double top_y, double bottom_y,
+                       double max_w, unsigned color)
+{
+    char prefix[PATH_MAX];
+    size_t len = strlen(text ? text : "");
+    if (cursor < 0) cursor = 0;
+    if (cursor > (int)len) cursor = (int)len;
+    snprintf(prefix, sizeof prefix, "%.*s", cursor, text ? text : "");
+    double cw = jti_text_width(cr, prefix, font_size, weight, 0.0);
+    if (max_w > 0.0 && cw > max_w) cw = max_w;
+    cairo_set_source_rgba(cr, JTI_R(color), JTI_G(color), JTI_B(color), 1.0);
+    cairo_set_line_width(cr, 1.5);
+    cairo_move_to(cr, x + cw, top_y);
+    cairo_line_to(cr, x + cw, bottom_y);
+    cairo_stroke(cr);
 }
 
 static void dialog_key(xkb_keysym_t sym)
@@ -4497,29 +4552,35 @@ static void dialog_key(xkb_keysym_t sym)
     }
     if (d->kind != DLG_TEXT) return;
     size_t len = strlen(d->text);
+    int changed = 0;
     if (sym == XKB_KEY_BackSpace) {
         if (d->cursor > 0) {
             memmove(d->text + d->cursor - 1, d->text + d->cursor,
                     len - (size_t)d->cursor + 1);
             d->cursor--;
+            changed = 1;
         }
     } else if (sym == XKB_KEY_Delete) {
-        if (d->cursor < (int)len)
+        if (d->cursor < (int)len) {
             memmove(d->text + d->cursor, d->text + d->cursor + 1,
                     len - (size_t)d->cursor);
+            changed = 1;
+        }
     } else if (sym == XKB_KEY_Left) {
-        if (d->cursor > 0) d->cursor--;
+        if (d->cursor > 0) { d->cursor--; changed = 1; }
     } else if (sym == XKB_KEY_Right) {
-        if (d->cursor < (int)len) d->cursor++;
+        if (d->cursor < (int)len) { d->cursor++; changed = 1; }
     } else if (sym == XKB_KEY_Home) {
-        d->cursor = 0;
+        if (d->cursor != 0) { d->cursor = 0; changed = 1; }
     } else if (sym == XKB_KEY_End) {
-        d->cursor = (int)len;
+        if (d->cursor != (int)len) { d->cursor = (int)len; changed = 1; }
     } else if (sym >= 0x20 && sym < 0x7f && len < sizeof d->text - 1) {
         memmove(d->text + d->cursor + 1, d->text + d->cursor,
                 len - (size_t)d->cursor + 1);
         d->text[d->cursor++] = (char)sym;
+        changed = 1;
     }
+    if (changed) caret_reset(a);
     a->dlg_win.dirty = 1;
 }
 
@@ -4552,6 +4613,7 @@ static void dialog_open(Out *o, DialogKind kind, const char *title,
     d->ok_id = ok_id;
     d->on_ok = on_ok;
     a->dialog = d;
+    caret_reset(a);
     win_open(a, &a->dlg_win, d->title, "jtwpi-dialog", 460,
              dialog_height(kind), o->scale, dialog_win_close_cb);
 }
@@ -7661,6 +7723,7 @@ int main(int argc, char **argv)
             thumb_wake_drain();
             thumb_collect(a);
         }
+        caret_tick(a);
         /* Advance the hue wheel; accent_set() marks the outputs dirty so the
          * paint below picks up the new colour on the next frame callback. */
         if (a->rainbow_mode) accent_tick(a, now_sec());

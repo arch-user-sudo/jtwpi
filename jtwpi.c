@@ -1995,8 +1995,12 @@ static char *desktop_directory(App *a)
                 v++;
             }
             char *out = NULL;
-            if (!strncmp(v, "$HOME/", 6))
-                out = expand_home(v + 5);
+            if (!strncmp(v, "$HOME/", 6)) {
+                const char *home = getenv("HOME") ? getenv("HOME") : "/";
+                size_t n = strlen(home) + strlen(v + 6) + 2;
+                out = xmalloc(n);
+                snprintf(out, n, "%s/%s", home, v + 6);
+            }
             else if (!strcmp(v, "$HOME"))
                 out = xstrdup(getenv("HOME") ? getenv("HOME") : "/");
             else if (*v == '/')

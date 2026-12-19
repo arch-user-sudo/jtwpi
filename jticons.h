@@ -637,13 +637,15 @@ static void jti_app_tile(cairo_t *cr, const char *name, const JtiPalette *p,
 static void jti_set_crisp(cairo_t *cr, int target)
 {
     if (target > 48) return;
+    static cairo_font_options_t *fo;
+    if (!fo) {
+        fo = cairo_font_options_create();
+        cairo_font_options_set_antialias(fo, CAIRO_ANTIALIAS_NONE);
+        cairo_font_options_set_hint_style(fo, CAIRO_HINT_STYLE_FULL);
+        cairo_font_options_set_hint_metrics(fo, CAIRO_HINT_METRICS_ON);
+    }
     cairo_set_antialias(cr, CAIRO_ANTIALIAS_NONE);
-    cairo_font_options_t *fo = cairo_font_options_create();
-    cairo_font_options_set_antialias(fo, CAIRO_ANTIALIAS_NONE);
-    cairo_font_options_set_hint_style(fo, CAIRO_HINT_STYLE_FULL);
-    cairo_font_options_set_hint_metrics(fo, CAIRO_HINT_METRICS_ON);
     cairo_set_font_options(cr, fo);
-    cairo_font_options_destroy(fo);
 }
 
 /* ---------------------------------------------------------------- */

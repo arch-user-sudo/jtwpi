@@ -187,6 +187,13 @@ typedef struct {
     cairo_surface_t *sf;
     int sf_px;
     unsigned sf_accent;
+    /* Rasterized label, reused across repaints.  The key fields make a
+     * stale entry impossible: a redraw only reuses the surface when the
+     * colour, cell width, device scale and font generation all match. */
+    cairo_surface_t *label_sf;
+    unsigned label_fg;
+    int label_cw, label_scale;
+    unsigned label_fontgen;
 } DIcon;
 
 /* Shared thumbnail cache entry.  jtwpi has one set for every output because
@@ -492,6 +499,10 @@ static App *g_app;
 /* Bumped whenever the desktop icon set is reloaded so in-flight previews from
  * the old set are discarded instead of being painted onto new icons. */
 static atomic_uint g_thumb_gen;
+
+/* Bumped when the interface font changes; cached label surfaces include it
+ * in their key so they can never outlive a font reload. */
+static unsigned g_font_gen;
 
 /* ---- forward declarations ----------------------------------------------- */
 static void out_mark(Out *o);
@@ -1357,6 +1368,7 @@ static void fonts_reload(App *a)
     if (!strcmp(old, jti_font_family)) return;
 
     jti_font_cache_clear();
+    g_font_gen++;
     for (int i = 0; i < a->n_outs; i++) {
         Out *o = &a->outs[i];
         for (int k = 0; k < o->n; k++) {
@@ -2088,6 +2100,7 @@ static void icon_free(DIcon *ic)
     free(ic->path); free(ic->key); free(ic->name);
     free(ic->icon); free(ic->exec);
     if (ic->sf) cairo_surface_destroy(ic->sf);
+    if (ic->label_sf) cairo_surface_destroy(ic->label_sf);
     memset(ic, 0, sizeof *ic);
 }
 
@@ -3060,10 +3073,11 @@ static void draw_cached_icon(cairo_t *cr, cairo_surface_t *sf, int px,
     cairo_restore(cr);
 }
 
-/* Labels are drawn live with Pango on the scaled output context, like
- * jtfiles.  A label surface cached at logical size was the source of the
- * blocky text at scale > 1. */
-static void draw_icon_label(App *a, cairo_t *cr, const DIcon *ic,
+/* Labels are live Pango text, but their bitmap only changes when the text,
+ * font, colour or scale changes.  Rasterize once per icon into a small
+ * surface and blit it on later frames; the key compare (colour, cell width,
+ * scale, font generation) makes a stale entry impossible. */
+static void draw_icon_label(App *a, cairo_t *cr, DIcon *ic,
                             double x, double y, int cw)
 {
     const char *name = ic->name ? ic->name : "";
@@ -3071,21 +3085,78 @@ static void draw_icon_label(App *a, cairo_t *cr, const DIcon *ic,
     if (!*name || lw <= 0.0) return;
 
     double ly = y + CELL_PAD_TOP + a->icon_size + CELL_LABEL_GAP;
-    PangoLayout *l = jti_layout(cr, name, 11, 700, 0.0);
+    cairo_matrix_t cm;
+    cairo_get_matrix(cr, &cm);
+    int scale = (int)lround(cm.xx);
+    unsigned fg = a->pal.fg;
+    /* Fractional positions (mid-drag) are drawn live so the text stays on
+     * the exact pixel it had before caching existed. */
+    int cacheable = scale > 0 && cm.xy == 0.0 && cm.yx == 0.0 &&
+                    x == floor(x) && y == floor(y);
+
+    if (cacheable && ic->label_sf && ic->label_fg == fg &&
+        ic->label_cw == cw && ic->label_scale == scale &&
+        ic->label_fontgen == g_font_gen) {
+        cairo_save(cr);
+        cairo_identity_matrix(cr);
+        cairo_set_source_surface(cr, ic->label_sf,
+                                 (x + 5.0) * scale, ly * scale);
+        cairo_paint(cr);
+        cairo_restore(cr);
+        return;
+    }
+
+    cairo_surface_t *sf = NULL;
+    cairo_t *lc = cr;
+    if (cacheable) {
+        int dw = (int)ceil(lw * scale), dh = LABEL_HEIGHT * scale;
+        sf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, dw, dh);
+        if (cairo_surface_status(sf) == CAIRO_STATUS_SUCCESS) {
+            lc = cairo_create(sf);
+            cairo_scale(lc, scale, scale);
+        } else {
+            cairo_surface_destroy(sf);
+            sf = NULL;
+            lc = cr;
+        }
+    }
+    if (lc == cr) {
+        cairo_save(cr);
+        cairo_translate(cr, x + 5.0, ly);
+    }
+
+    PangoLayout *l = jti_layout(lc, name, 11, 700, 0.0);
     pango_layout_set_width(l, (int)lround(lw * PANGO_SCALE));
     pango_layout_set_alignment(l, PANGO_ALIGN_CENTER);
     pango_layout_set_wrap(l, PANGO_WRAP_WORD_CHAR);
     pango_layout_set_ellipsize(l, PANGO_ELLIPSIZE_END);
     pango_layout_set_height(l, -2);
+    cairo_rectangle(lc, 0, 0, lw, LABEL_HEIGHT);
+    cairo_clip(lc);
+    cairo_move_to(lc, 0, 0);
+    jti_rgba(lc, fg, 1.0);
+    pango_cairo_show_layout(lc, l);
+    g_object_unref(l);
+
+    if (lc == cr) {
+        cairo_restore(cr);
+        return;
+    }
+    cairo_destroy(lc);
+    cairo_surface_flush(sf);
+
+    if (ic->label_sf) cairo_surface_destroy(ic->label_sf);
+    ic->label_sf = sf;
+    ic->label_fg = fg;
+    ic->label_cw = cw;
+    ic->label_scale = scale;
+    ic->label_fontgen = g_font_gen;
 
     cairo_save(cr);
-    cairo_rectangle(cr, x + 5.0, ly, lw, LABEL_HEIGHT);
-    cairo_clip(cr);
-    cairo_move_to(cr, x + 5.0, ly);
-    jti_rgba(cr, a->pal.fg, 1.0);
-    pango_cairo_show_layout(cr, l);
+    cairo_identity_matrix(cr);
+    cairo_set_source_surface(cr, sf, (x + 5.0) * scale, ly * scale);
+    cairo_paint(cr);
     cairo_restore(cr);
-    g_object_unref(l);
 }
 
 static void draw_icon(App *a, cairo_t *cr, Out *o, DIcon *ic,
@@ -3194,14 +3265,49 @@ static void paint_vignette(cairo_t *cr, int w, int h)
     cairo_surface_t *sprite = vignette_sprite();
     if (!sprite || w <= 0 || h <= 0) return;
 
-    cairo_pattern_t *pat = cairo_pattern_create_for_surface(sprite);
-    cairo_matrix_t m;
-    cairo_matrix_init_scale(&m, (double)VIGNETTE_SIZE / w,
-                            (double)VIGNETTE_SIZE / h);
-    cairo_pattern_set_matrix(pat, &m); /* user pixels -> sprite pixels */
-    cairo_set_source(cr, pat);
+    /* Stretching the sprite across the whole output on every repaint costs
+     * milliseconds.  Pre-scale it once to the output's device size and blit
+     * the cached result 1:1: the gradient is identical, the fill is cheap. */
+    cairo_matrix_t cm;
+    cairo_get_matrix(cr, &cm);
+    int dw = (int)lround(w * cm.xx), dh = (int)lround(h * cm.yy);
+    if (dw <= 0 || dh <= 0) return;
+
+    static struct { int w, h; cairo_surface_t *sf; } cache[MAX_OUTPUTS];
+    static int next;
+    cairo_surface_t *scaled = NULL;
+    for (int i = 0; i < MAX_OUTPUTS; i++)
+        if (cache[i].sf && cache[i].w == dw && cache[i].h == dh) {
+            scaled = cache[i].sf;
+            break;
+        }
+    if (!scaled) {
+        int slot = next++ % MAX_OUTPUTS;
+        if (cache[slot].sf) cairo_surface_destroy(cache[slot].sf);
+        cache[slot].sf = NULL;
+        cairo_surface_t *sf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32,
+                                                        dw, dh);
+        if (cairo_surface_status(sf) != CAIRO_STATUS_SUCCESS) {
+            cairo_surface_destroy(sf);
+            return;
+        }
+        cairo_t *sc = cairo_create(sf);
+        cairo_scale(sc, (double)dw / VIGNETTE_SIZE, (double)dh / VIGNETTE_SIZE);
+        cairo_set_source_surface(sc, sprite, 0, 0);
+        cairo_paint(sc);
+        cairo_destroy(sc);
+        cairo_surface_flush(sf);
+        cache[slot].w = dw;
+        cache[slot].h = dh;
+        cache[slot].sf = sf;
+        scaled = sf;
+    }
+
+    cairo_save(cr);
+    cairo_identity_matrix(cr);
+    cairo_set_source_surface(cr, scaled, 0, 0);
     cairo_paint(cr);
-    cairo_pattern_destroy(pat);
+    cairo_restore(cr);
 }
 
 /* The post-drop selection batch is identified by name, so a rescan during

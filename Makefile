@@ -1,5 +1,5 @@
 CC      ?= cc
-PKGS    := wayland-client cairo pango pangocairo xkbcommon gio-unix-2.0 poppler-glib
+PKGS    := wayland-client cairo pango pangocairo xkbcommon gio-unix-2.0 poppler-glib gdk-pixbuf-2.0
 
 CFLAGS  ?= -march=native -O2 -g -flto -s
 CFLAGS  += -Wall -Wextra -Wno-unused-parameter -std=gnu11

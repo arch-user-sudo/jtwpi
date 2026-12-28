@@ -33,6 +33,7 @@
 #include <pango/pangocairo.h>
 #include <gio/gio.h>
 #include <gio/gdesktopappinfo.h>
+#include <gdk-pixbuf/gdk-pixbuf.h>
 #include <poppler/glib/poppler.h>
 #include <xkbcommon/xkbcommon.h>
 
@@ -468,6 +469,8 @@ struct App {
     int n_post_names, post_armed;
     /* Shared appearance.conf toggle for all accent-border laps. */
     int border_anim_enabled;
+    /* Icon theme name from ~/.config/jt/appearance.conf (no GTK). */
+    char icon_theme[128];
     /* >0: lap running; -1: lap already played for this batch. */
     double post_sel_anim_start;
 
@@ -1268,41 +1271,72 @@ static void appearance_menu_stop_lap(Menu *m)
  * off unless the file says otherwise. */
 static void appearance_config_load(App *a)
 {
+    char old_theme[sizeof a->icon_theme];
+    snprintf(old_theme, sizeof old_theme, "%s", a->icon_theme);
+
     a->border_anim_enabled = 0;
+    snprintf(a->icon_theme, sizeof a->icon_theme, "hicolor");
+
     const char *home = getenv("HOME");
-    if (!home || !*home) return;
+    if (!home || !*home) {
+        if (strcmp(old_theme, a->icon_theme) != 0) {
+            for (int i = 0; i < a->n_outs; i++) {
+                Out *o = &a->outs[i];
+                for (int k = 0; k < o->n; k++) {
+                    if (o->icons[k].sf) { cairo_surface_destroy(o->icons[k].sf); o->icons[k].sf = NULL; }
+                }
+                out_mark(o);
+            }
+        }
+        return;
+    }
+
     char path[512];
     snprintf(path, sizeof path, "%s/.config/jt/%s", home, APPEARANCE_CONFIG);
     FILE *file = fopen(path, "r");
-    if (!file) return;
-    char line[256];
-    while (fgets(line, sizeof line, file)) {
-        char *text = line;
-        while (*text == ' ' || *text == '\t') text++;
-        char *end = text + strlen(text);
-        while (end > text && (end[-1] == '\n' || end[-1] == '\r' ||
-                              end[-1] == ' ' || end[-1] == '\t'))
-            *--end = '\0';
-        if (!*text || *text == '#') continue;
-        char *key = "";
-        char *value = text;
-        char *equals = strchr(text, '=');
-        if (equals) {
-            *equals = '\0';
-            key = text;
-            value = equals + 1;
-            char *key_end = key + strlen(key);
-            while (key_end > key && (key_end[-1] == ' ' ||
-                                     key_end[-1] == '\t'))
-                *--key_end = '\0';
-            while (*value == ' ' || *value == '\t') value++;
+    if (file) {
+        char line[256];
+        while (fgets(line, sizeof line, file)) {
+            char *text = line;
+            while (*text == ' ' || *text == '\t') text++;
+            char *end = text + strlen(text);
+            while (end > text && (end[-1] == '\n' || end[-1] == '\r' ||
+                                  end[-1] == ' ' || end[-1] == '\t'))
+                *--end = '\0';
+            if (!*text || *text == '#') continue;
+            char *key = "";
+            char *value = text;
+            char *equals = strchr(text, '=');
+            if (equals) {
+                *equals = '\0';
+                key = text;
+                value = equals + 1;
+                char *key_end = key + strlen(key);
+                while (key_end > key && (key_end[-1] == ' ' ||
+                                         key_end[-1] == '\t'))
+                    *--key_end = '\0';
+                while (*value == ' ' || *value == '\t') value++;
+            }
+            if (!*value) continue;
+            if (!*key || !strcmp(key, "accent_border_animation") ||
+                !strcmp(key, "jtlabwc_border_anim_enabled"))
+                a->border_anim_enabled = appearance_config_bool(value);
+            else if (!strcasecmp(key, "icon_theme"))
+                snprintf(a->icon_theme, sizeof a->icon_theme, "%s", value);
         }
-        if (!*value) continue;
-        if (!*key || !strcmp(key, "accent_border_animation") ||
-            !strcmp(key, "jtlabwc_border_anim_enabled"))
-            a->border_anim_enabled = appearance_config_bool(value);
+        fclose(file);
     }
-    fclose(file);
+
+    if (strcmp(old_theme, a->icon_theme) != 0) {
+        for (int i = 0; i < a->n_outs; i++) {
+            Out *o = &a->outs[i];
+            for (int k = 0; k < o->n; k++) {
+                if (o->icons[k].sf) { cairo_surface_destroy(o->icons[k].sf); o->icons[k].sf = NULL; }
+            }
+            out_mark(o);
+        }
+    }
+
     if (!a->border_anim_enabled) {
         a->post_sel_anim_start = -1;
         for (int i = 0; i < a->n_outs; i++)
@@ -2458,12 +2492,158 @@ static void select_in_rect(Out *o, double x0, double y0, double x1, double y1,
 
 /* ---- icon rendering ------------------------------------------------------ */
 
+static cairo_surface_t *cairo_surface_from_pixbuf(const GdkPixbuf *pb)
+{
+    if (!pb) return NULL;
+    int w = gdk_pixbuf_get_width(pb);
+    int h = gdk_pixbuf_get_height(pb);
+    int stride = gdk_pixbuf_get_rowstride(pb);
+    int nchan = gdk_pixbuf_get_n_channels(pb);
+    int bps = gdk_pixbuf_get_bits_per_sample(pb);
+    if (w <= 0 || h <= 0 || bps != 8 || (nchan != 3 && nchan != 4))
+        return NULL;
+
+    cairo_surface_t *sf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
+    if (cairo_surface_status(sf) != CAIRO_STATUS_SUCCESS) return NULL;
+    unsigned char *dst = cairo_image_surface_get_data(sf);
+    int dst_stride = cairo_image_surface_get_stride(sf);
+    const unsigned char *src = gdk_pixbuf_get_pixels(pb);
+    for (int y = 0; y < h; y++) {
+        const unsigned char *srow = src + y * stride;
+        uint32_t *drow = (uint32_t *)(dst + y * dst_stride);
+        for (int x = 0; x < w; x++) {
+            unsigned char r = srow[x * nchan + 0];
+            unsigned char g = srow[x * nchan + 1];
+            unsigned char b = srow[x * nchan + 2];
+            unsigned char a = (nchan == 4) ? srow[x * nchan + 3] : 255;
+            /* premultiply for CAIRO_FORMAT_ARGB32 */
+            if (a < 255) {
+                r = (unsigned char)((r * a + 127) / 255);
+                g = (unsigned char)((g * a + 127) / 255);
+                b = (unsigned char)((b * a + 127) / 255);
+            }
+            drow[x] = ((uint32_t)a << 24) | ((uint32_t)r << 16) |
+                      ((uint32_t)g << 8) | (uint32_t)b;
+        }
+    }
+    cairo_surface_mark_dirty(sf);
+    return sf;
+}
+
+static cairo_surface_t *load_icon_file(const char *path, int px)
+{
+    if (!path || !*path) return NULL;
+    GError *err = NULL;
+    GdkPixbuf *pb = gdk_pixbuf_new_from_file_at_scale(path, px, px, TRUE, &err);
+    if (!pb) { if (err) g_error_free(err); return NULL; }
+    cairo_surface_t *sf = cairo_surface_from_pixbuf(pb);
+    g_object_unref(pb);
+    return sf;
+}
+
+static cairo_surface_t *load_app_icon_surface(const char *icon, int px,
+                                               const char *theme)
+{
+    if (!icon || !*icon) return NULL;
+
+    char namebuf[PATH_MAX];
+    const char *name = icon;
+    if (icon[0] == '~') {
+        const char *home = getenv("HOME");
+        if (home) { snprintf(namebuf, sizeof namebuf, "%s%s", home, icon + 1); name = namebuf; }
+    }
+
+    if (name[0] == '/') {
+        cairo_surface_t *sf = load_icon_file(name, px);
+        if (sf) return sf;
+        /* try adding .png */
+        char p2[PATH_MAX];
+        snprintf(p2, sizeof p2, "%s.png", name);
+        return load_icon_file(p2, px);
+    }
+
+    char base[256];
+    snprintf(base, sizeof base, "%s", name);
+    size_t bl = strlen(base);
+    if (bl > 4 && (!strcasecmp(base + bl - 4, ".png") || !strcasecmp(base + bl - 4, ".svg") ||
+                   !strcasecmp(base + bl - 4, ".xpm")))
+        base[bl - 4] = '\0';
+
+    const char *home = getenv("HOME");
+    const char *themes[8];
+    int nt = 0;
+    if (theme && *theme) themes[nt++] = theme;
+    if (!theme || strcasecmp(theme, "hicolor") != 0) themes[nt++] = "hicolor";
+    themes[nt++] = "Adwaita";
+    themes[nt++] = "breeze";
+    themes[nt] = NULL;
+    const char *sizes[] = { "scalable", "256x256", "128x128", "64x64", "48x48", "32x32", NULL };
+    const char *exts[] = { ".png", ".svg", ".xpm", NULL };
+    const char *cats[] = { "apps", "applications", "mimetypes", "places", "devices", NULL };
+
+    /* pixmaps first (common for app-provided icons) */
+    const char *pixdirs[] = { "/usr/share/pixmaps", "/usr/local/share/pixmaps", NULL };
+    for (int d = 0; pixdirs[d]; d++) {
+        for (int e = 0; exts[e]; e++) {
+            char p[PATH_MAX];
+            snprintf(p, sizeof p, "%s/%s%s", pixdirs[d], base, exts[e]);
+            if (access(p, R_OK) == 0) {
+                cairo_surface_t *sf = load_icon_file(p, px);
+                if (sf) return sf;
+            }
+        }
+    }
+
+    /* themed icon dirs */
+    for (int t = 0; themes[t]; t++) {
+        for (int s = 0; sizes[s]; s++) {
+            for (int c = 0; cats[c]; c++) {
+                char roots[4][PATH_MAX];
+                int nr = 0;
+                snprintf(roots[nr++], sizeof roots[0], "/usr/share/icons/%s/%s/%s", themes[t], sizes[s], cats[c]);
+                snprintf(roots[nr++], sizeof roots[0], "/usr/local/share/icons/%s/%s/%s", themes[t], sizes[s], cats[c]);
+                if (home) {
+                    snprintf(roots[nr++], sizeof roots[0], "%s/.local/share/icons/%s/%s/%s", home, themes[t], sizes[s], cats[c]);
+                    snprintf(roots[nr++], sizeof roots[0], "%s/.icons/%s/%s/%s", home, themes[t], sizes[s], cats[c]);
+                }
+                for (int r = 0; r < nr; r++) {
+                    for (int e = 0; exts[e]; e++) {
+                        char p[PATH_MAX];
+                        snprintf(p, sizeof p, "%s/%s%s", roots[r], base, exts[e]);
+                        if (access(p, R_OK) == 0) {
+                            cairo_surface_t *sf = load_icon_file(p, px);
+                            if (sf) return sf;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (home) {
+        char p[PATH_MAX];
+        for (int e = 0; exts[e]; e++) {
+            snprintf(p, sizeof p, "%s/.local/share/pixmaps/%s%s", home, base, exts[e]);
+            if (access(p, R_OK) == 0) { cairo_surface_t *sf = load_icon_file(p, px); if (sf) return sf; }
+        }
+    }
+    return NULL;
+}
+
 static void icon_surface_for(App *a, Out *o, DIcon *ic)
 {
     int px = icon_device_px(a, o);
     if (ic->sf && ic->sf_px == px && ic->sf_accent == a->accent) return;
     if (ic->sf) cairo_surface_destroy(ic->sf);
-    ic->sf = jti_icon_surface(ic->icon, px, &a->pal, 1, ic->name);
+    ic->sf = NULL;
+
+    /* Prefer real themed icons for app launchers and normal files.
+     * Folders keep jtwpi's own built-in folder drawing/animation. */
+    if (!ic->is_dir && ic->icon && *ic->icon)
+        ic->sf = load_app_icon_surface(ic->icon, px, a->icon_theme);
+
+    if (!ic->sf)
+        ic->sf = jti_icon_surface(ic->icon, px, &a->pal, 1, ic->name);
     ic->sf_px = px;
     ic->sf_accent = a->accent;
 }
@@ -6720,7 +6900,16 @@ static struct wl_surface *dnd_icon_create(App *a, Out *o)
     cairo_set_source_rgba(cr, 0, 0, 0, 0);
     cairo_paint(cr);
     cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
-    jti_icon_draw(cr, sel->icon, (double)sz, 0, 0, &a->pal, 1, sel->name);
+    cairo_surface_t *thumb = thumbnail_get(a, o, sel);
+    if (thumb) {
+        thumbnail_draw(cr, thumb, a->icon_size, 0, 0);
+    } else {
+        icon_surface_for(a, o, sel);
+        if (sel->sf)
+            draw_cached_icon(cr, sel->sf, sel->sf_px, a->icon_size, 0, 0);
+        else
+            jti_icon_draw(cr, sel->icon, (double)sz, 0, 0, &a->pal, 1, sel->name);
+    }
     cairo_destroy(cr);
     cairo_surface_flush(cs);
     cairo_surface_destroy(cs);
